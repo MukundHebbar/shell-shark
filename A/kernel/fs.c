@@ -281,7 +281,7 @@ iget(uint dev, uint inum)
 // Returns ip to enable ip = idup(ip1) idiom.
 struct inode*
 idup(struct inode *ip)
-{
+{ 
   acquire(&itable.lock);
   ip->ref++;
   release(&itable.lock);

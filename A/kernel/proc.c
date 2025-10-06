@@ -125,6 +125,11 @@ found:
   p->pid = allocpid();
   p->state = USED;
 
+  // initialize lazy-loading fields
+  p->elf = 0;
+  p->nsegs = 0;
+  p->stackbase = 0;
+
   // Allocate a trapframe page.
   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
     freeproc(p);
@@ -162,6 +167,13 @@ freeproc(struct proc *p)
     proc_freepagetable(p->pagetable, p->sz);
   p->pagetable = 0;
   p->sz = 0;
+
+  // release any retained executable inode used for lazy loading
+  if(p->elf){
+    iput(p->elf);
+    p->elf = 0;
+  }
+
   p->pid = 0;
   p->parent = 0;
   p->name[0] = 0;
@@ -275,6 +287,17 @@ kfork(void)
     return -1;
   }
   np->sz = p->sz;
+
+  // If parent had an executable retained for lazy loading, copy that reference
+  // and the recorded ELF segments metadata so the child can fault in pages too.
+  np->nsegs = p->nsegs;
+  for(int si = 0; si < p->nsegs; si++){
+    np->segs[si] = p->segs[si];
+  }
+  if(p->elf){
+    np->elf = idup(p->elf);
+  }
+  np->stackbase = p->stackbase;
 
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
@@ -482,7 +505,7 @@ sched(void)
   if(p->state == RUNNING)
     panic("sched RUNNING");
   if(intr_get())
-    panic("sched interruptible");
+    panic("sched interruptible"); 
 
   intena = mycpu()->intena;
   swtch(&p->context, &mycpu()->context);

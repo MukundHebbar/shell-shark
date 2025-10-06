@@ -1,0 +1,5 @@
+kernel/printf.o: kernel/printf.c \
+ /opt/riscv64-gnu-toolchain-elf-bin/lib/gcc/riscv64-unknown-elf/15.1.0/include/stdarg.h \
+ kernel/types.h kernel/param.h kernel/spinlock.h kernel/sleeplock.h \
+ kernel/fs.h kernel/file.h kernel/memlayout.h kernel/riscv.h \
+ kernel/defs.h kernel/proc.h

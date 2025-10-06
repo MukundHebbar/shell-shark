@@ -445,22 +445,93 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
   }
 }
 
-// allocate and map user memory if process is referencing a page
-// that was lazily allocated in sys_sbrk().
-// returns 0 if va is invalid or already mapped, or if
-// out of physical memory, and physical address if successful.
+// allocate and map user memory on demand.
+// - text/data segments: load from the executable inode recorded in proc (file-backed).
+// - heap (sbrk): allocate zero-filled page on first access.
+// - stack: allocate zero-filled page if faulting address is inside the stack region.
+// returns 0 if va is invalid or already mapped, or if out of physical memory,
+// and returns physical address (kernel pointer) on success.
 uint64
 vmfault(pagetable_t pagetable, uint64 va, int read)
 {
   uint64 mem;
   struct proc *p = myproc();
 
+  // round down to page
+  va = PGROUNDDOWN(va);
+
+  // If already mapped, nothing to do.
+  if(ismapped(pagetable, va))
+    return 0;
+
+  // Check if fault is within the user stack region.
+  if(p->stackbase && va >= p->stackbase && va < p->stackbase + USERSTACK*PGSIZE){
+    mem = (uint64) kalloc();
+    if(mem == 0)
+      return 0;
+    memset((void *)mem, 0, PGSIZE);
+    if(mappages(p->pagetable, va, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0){
+      kfree((void*)mem);
+      return 0;
+    }
+    return mem;
+  }
+
+  // If the faulting address is beyond the process heap/segments, it's invalid.
   if (va >= p->sz)
     return 0;
-  va = PGROUNDDOWN(va);
-  if(ismapped(pagetable, va)) {
-    return 0;
+
+  // Check if the address lies inside one of the ELF-recorded segments (file-backed).
+  // Only attempt file-backed load if we retained an executable inode.
+  if(p->elf){
+    for(int i = 0; i < p->nsegs; i++){
+      uint64 seg_va = p->segs[i].vaddr;
+      uint64 seg_memsz = p->segs[i].memsz;
+      uint64 seg_filesz = p->segs[i].filesz;
+      uint64 seg_off = p->segs[i].off;
+      int seg_flags = p->segs[i].flags;
+
+      if(va >= seg_va && va < seg_va + seg_memsz){
+        // file-backed page (or partially file-backed)
+        mem = (uint64) kalloc();
+        if(mem == 0)
+          return 0;
+        memset((void*)mem, 0, PGSIZE);
+
+        uint64 page_offset = va - seg_va;
+        // how many bytes to read from file for this page
+        uint64 toread = 0;
+        if(page_offset < seg_filesz){
+          uint64 avail = seg_filesz - page_offset;
+          toread = avail < PGSIZE ? avail : PGSIZE;
+        }
+
+        if(toread > 0){
+          // read file-backed portion
+          ilock(p->elf);
+          if(readi(p->elf, 0, (uint64)mem, seg_off + page_offset, toread) != (int)toread){
+            iunlock(p->elf);
+            kfree((void*)mem);
+            return 0;
+          }
+          iunlock(p->elf);
+        }
+
+        // map with permissions based on ELF flags
+        int perm = PTE_U | PTE_R;
+        if(seg_flags & ELF_PROG_FLAG_WRITE) perm |= PTE_W;
+        if(seg_flags & ELF_PROG_FLAG_EXEC) perm |= PTE_X;
+
+        if(mappages(p->pagetable, va, PGSIZE, mem, perm) != 0){
+          kfree((void*)mem);
+          return 0;
+        }
+        return mem;
+      }
+    }
   }
+
+  // Otherwise it's heap/data — allocate a zeroed page with writable permissions.
   mem = (uint64) kalloc();
   if(mem == 0)
     return 0;

@@ -1,3 +1,4 @@
+struct inode;
 // Saved registers for kernel context switches.
 struct context {
   uint64 ra;
@@ -103,5 +104,21 @@ struct proc {
   struct context context;      // swtch() here to run process
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
+
+  // Lazy-loading support: keep a reference to the executable inode
+  // and the program segments so pages can be loaded on demand.
+  struct inode *elf;           // Executable inode retained for demand loading
+  struct {
+    uint64 vaddr;              // segment virtual base (page-aligned)
+    uint64 filesz;             // bytes present in file
+    uint64 memsz;              // bytes in memory (may be > filesz)
+    uint64 off;                // offset into file
+    int flags;                 // ELF proghdr flags (exec/write/read)
+  } segs[16];
+  int nsegs;                   // number of recorded segments
+
+  // Stack region base (lowest virtual address of the user stack area)
+  uint64 stackbase;
+
   char name[16];               // Process name (debugging)
 };
