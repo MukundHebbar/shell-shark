@@ -120,5 +120,8 @@ struct proc {
   // Stack region base (lowest virtual address of the user stack area)
   uint64 stackbase;
 
+  // Resident page FIFO sequence counter (incremented each time a page becomes resident)
+  int res_seq;
+
   char name[16];               // Process name (debugging)
 };

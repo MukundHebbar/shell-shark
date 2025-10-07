@@ -129,6 +129,8 @@ found:
   p->elf = 0;
   p->nsegs = 0;
   p->stackbase = 0;
+  // resident sequence starts at 0 for each process
+  p->res_seq = 0;
 
   // Allocate a trapframe page.
   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
@@ -298,6 +300,8 @@ kfork(void)
     np->elf = idup(p->elf);
   }
   np->stackbase = p->stackbase;
+  // reset sequence counter for new child process
+  np->res_seq = 0;
 
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);

@@ -105,6 +105,28 @@ kexec(char *path, char **argv)
   // record stack base for lazy stack allocation on page faults
   p->stackbase = stackbase;
 
+  // Compute text/data ranges for INIT-LAZYMAP log.
+  uint64 text_start = (uint64)-1, text_end = 0;
+  uint64 data_start = (uint64)-1, data_end = 0;
+  for(i = 0; i < p->nsegs; i++){
+    uint64 sv = p->segs[i].vaddr;
+    uint64 se = p->segs[i].vaddr + p->segs[i].memsz;
+    if(p->segs[i].flags & ELF_PROG_FLAG_EXEC){
+      if(sv < text_start) text_start = sv;
+      if(se > text_end) text_end = se;
+    }
+    if(p->segs[i].flags & ELF_PROG_FLAG_WRITE){
+      if(sv < data_start) data_start = sv;
+      if(se > data_end) data_end = se;
+    }
+  }
+  if(text_start == (uint64)-1) { text_start = 0; text_end = 0; }
+  if(data_start == (uint64)-1) { data_start = 0; data_end = 0; }
+
+  // Log initial lazy-mapping layout for the process
+  printf("[pid %d] INIT-LAZYMAP text=[0x%lx,0x%lx) data=[0x%lx,0x%lx) heap_start=0x%lx stack_top=0x%lx\n",
+         p->pid, text_start, text_end, data_start, data_end, base, sp);
+
   // Assign the new pagetable to the process so vmfault/copyout
   // see the correct pagetable and size while we build the stack.
   oldpagetable = p->pagetable;

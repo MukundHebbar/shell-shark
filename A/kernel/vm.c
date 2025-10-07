@@ -107,7 +107,7 @@ walk(pagetable_t pagetable, uint64 va, int alloc)
     } else {
       if(!alloc || (pagetable = (pde_t*)kalloc()) == 0)
         return 0;
-      memset(pagetable, 0, PGSIZE);
+      memset(pagetable, 0, PGSIZE); // all entries within the page table are marked as zero,  thus fetching any entry from this page gives NULL
       *pte = PA2PTE(pagetable) | PTE_V;
     }
   }
@@ -474,6 +474,10 @@ vmfault(pagetable_t pagetable, uint64 va, int read)
       kfree((void*)mem);
       return 0;
     }
+    // Log allocation and resident record
+    printf("[pid %d] ALLOC va=0x%lx\n", p->pid, va);
+    p->res_seq = p->res_seq + 1;
+    printf("[pid %d] RESIDENT va=0x%lx seq=%d\n", p->pid, va, p->res_seq);
     return mem;
   }
 
@@ -526,6 +530,12 @@ vmfault(pagetable_t pagetable, uint64 va, int read)
           kfree((void*)mem);
           return 0;
         }
+
+        // Log executable load (LOADEXEC) for pages belonging to ELF segments
+        printf("[pid %d] LOADEXEC va=0x%lx seg=%d\n", p->pid, va, i);
+        p->res_seq = p->res_seq + 1;
+        printf("[pid %d] RESIDENT va=0x%lx seq=%d\n", p->pid, va, p->res_seq);
+
         return mem;
       }
     }
@@ -540,6 +550,10 @@ vmfault(pagetable_t pagetable, uint64 va, int read)
     kfree((void *)mem);
     return 0;
   }
+  // Log allocation and resident record for heap/data pages
+  printf("[pid %d] ALLOC va=0x%lx\n", p->pid, va);
+  p->res_seq = p->res_seq + 1;
+  printf("[pid %d] RESIDENT va=0x%lx seq=%d\n", p->pid, va, p->res_seq);
   return mem;
 }
 

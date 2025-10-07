@@ -68,9 +68,34 @@ usertrap(void)
     syscall();
   } else if((which_dev = devintr()) != 0){
     // ok
-  } else if((r_scause() == 15 || r_scause() == 13 || r_scause() == 12) &&
-            vmfault(p->pagetable, r_stval(), (r_scause() == 13)? 1 : 0) != 0) {
-    // page fault on lazily-allocated page (store/load/inst-fetch)
+  } else if(r_scause() == 15 || r_scause() == 13 || r_scause() == 12) {
+    // page fault - log PAGEFAULT then attempt lazy allocation/load
+    uint64 va = r_stval();
+    const char *access = (r_scause() == 13) ? "read" : (r_scause() == 15) ? "write" : "exec";
+    const char *cause = "swap";
+    // heuristically determine cause (stack, exec, heap, or swap)
+    if(p->stackbase && va >= p->stackbase && va < p->stackbase + USERSTACK*PGSIZE){
+      cause = "stack";
+    } else if (p->elf) {
+      for(int i = 0; i < p->nsegs; i++){
+        uint64 seg_va = p->segs[i].vaddr;
+        uint64 seg_memsz = p->segs[i].memsz;
+        if(va >= seg_va && va < seg_va + seg_memsz){
+          cause = "exec";
+          break;
+        }
+      }
+      if(cause[0] == 's' && cause[0] == 'w' && va < p->sz)
+        cause = "swap";
+    } else if (va < p->sz) {
+      cause = "heap";
+    }
+    printf("[pid %d] PAGEFAULT va=0x%lx access=%s cause=%s\n", p->pid, va, access, cause);
+    if(vmfault(p->pagetable, va, (r_scause() == 13) ? 1 : 0) == 0){
+      // failed to handle page fault -> kill process and log invalid access
+      printf("[pid %d] KILL invalid-access va=0x%lx access=%s\n", p->pid, va, access);
+      setkilled(p);
+    }
   } else {
     printf("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
     printf("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());
