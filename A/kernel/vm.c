@@ -98,8 +98,8 @@ pte_t *
 walk(pagetable_t pagetable, uint64 va, int alloc)
 {
   if(va >= MAXVA)
-    panic("walk");
-
+    //panic("walk"); return zero instead of panicking here.
+    return 0;
   for(int level = 2; level > 0; level--) {
     pte_t *pte = &pagetable[PX(level, va)];
     if(*pte & PTE_V) {
@@ -415,8 +415,10 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
   while(got_null == 0 && max > 0){
     va0 = PGROUNDDOWN(srcva);
     pa0 = walkaddr(pagetable, va0);
-    if(pa0 == 0)
-      return -1;
+    if(pa0 == 0) {
+      if((pa0 = vmfault(pagetable, va0, 0)) == 0)
+        return -1;
+    }
     n = PGSIZE - (srcva - va0);
     if(n > max)
       n = max;
@@ -470,7 +472,7 @@ vmfault(pagetable_t pagetable, uint64 va, int read)
     if(mem == 0)
       return 0;
     memset((void *)mem, 0, PGSIZE);
-    if(mappages(p->pagetable, va, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0){
+    if(mappages(pagetable, va, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0){
       kfree((void*)mem);
       return 0;
     }
@@ -526,7 +528,7 @@ vmfault(pagetable_t pagetable, uint64 va, int read)
         if(seg_flags & ELF_PROG_FLAG_WRITE) perm |= PTE_W;
         if(seg_flags & ELF_PROG_FLAG_EXEC) perm |= PTE_X;
 
-        if(mappages(p->pagetable, va, PGSIZE, mem, perm) != 0){
+        if(mappages(pagetable, va, PGSIZE, mem, perm) != 0){
           kfree((void*)mem);
           return 0;
         }
@@ -546,7 +548,7 @@ vmfault(pagetable_t pagetable, uint64 va, int read)
   if(mem == 0)
     return 0;
   memset((void *) mem, 0, PGSIZE);
-  if (mappages(p->pagetable, va, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0) {
+  if (mappages(pagetable, va, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0) {
     kfree((void *)mem);
     return 0;
   }

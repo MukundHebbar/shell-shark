@@ -21,12 +21,14 @@ struct run {
 struct {
   struct spinlock lock;
   struct run *freelist;
+  int freepages;
 } kmem;
 
 void
 kinit()
 {
   initlock(&kmem.lock, "kmem");
+  kmem.freepages = 0;
   freerange(end, (void*)PHYSTOP);
 }
 
@@ -55,10 +57,11 @@ kfree(void *pa)
   memset(pa, 1, PGSIZE);
 
   r = (struct run*)pa;
-
+ 
   acquire(&kmem.lock);
   r->next = kmem.freelist;
   kmem.freelist = r;
+  kmem.freepages++;
   release(&kmem.lock);
 }
 
@@ -72,11 +75,26 @@ kalloc(void)
 
   acquire(&kmem.lock);
   r = kmem.freelist;
-  if(r)
+  if(r) {
     kmem.freelist = r->next;
+    // update O(1) free-page counter
+    kmem.freepages--;
+  }
   release(&kmem.lock);
 
   if(r)
     memset((char*)r, 5, PGSIZE); // fill with junk
   return (void*)r;
+}
+
+// Return an approximate count of free 4096-byte pages.
+// O(1) read by returning the kmem.freepages counter.
+int
+kfreepages(void)
+{
+  int cnt;
+  acquire(&kmem.lock);
+  cnt = kmem.freepages;
+  release(&kmem.lock);
+  return cnt;
 }

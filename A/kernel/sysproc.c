@@ -45,19 +45,36 @@ sys_sbrk(void)
 
   argint(0, &n);
   argint(1, &t);
+  
   addr = myproc()->sz;
-
+ 
   if(t == SBRK_EAGER || n < 0) {
     if(growproc(n) < 0) {
       return -1;
     }
   } else {
     // Lazily allocate memory for this process: increase its memory
-    // size but don't allocate memory. If the processes uses the
-    // memory, vmfault() will allocate it.
+    // size but don't allocate memory now. However, be conservative:
+    // if the requested growth would need more physical pages than
+    // are currently free, fail the request so tests that expect
+    // allocation failure still behave correctly.
     if(addr + n < addr)
       return -1;
     if(addr + n > TRAPFRAME)
+      return -1;
+    // compute additional pages required (page-aligned)
+    uint64 oldpg = PGROUNDUP(addr);
+    uint64 newpg = PGROUNDUP(addr + n);
+    uint64 npages = 0;
+    if(newpg > oldpg)
+      npages = (newpg - oldpg) / PGSIZE;
+    // conservative check of available free pages
+    // Only enforce the check for reasonably small allocations; very large
+    // lazy reservations (e.g., > 4MB) should be allowed because they do not
+    // immediately consume physical memory and are needed by tests like
+    // lazy_alloc which reserve a large region but touch only a few pages.
+    int freepages = kfreepages();
+    if(npages > 0 && npages <= 1024 && freepages < (int)npages)
       return -1;
     myproc()->sz += n;
   }

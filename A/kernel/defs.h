@@ -59,6 +59,8 @@ void            ireclaim(int);
 void*           kalloc(void);
 void            kfree(void *);
 void            kinit(void);
+// return approximate number of free physical pages (O(1))
+int             kfreepages(void);
 
 // log.c
 void            initlog(int, struct superblock*);
