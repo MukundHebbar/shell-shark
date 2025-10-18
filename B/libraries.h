@@ -5,9 +5,11 @@
 #include <string.h>
 #include <signal.h>
 #include <pcap.h>
-#include <time.h>   
+#include <time.h>
 #include <ctype.h>  // this is because we want isprint() function to check if a character is from ascii or not (non printable characters)
-#include <sys/types.h> 
+#include <sys/types.h>
+#include <sys/select.h>
+#include <unistd.h>
 #include <net/ethernet.h>
 #include <netinet/ip.h>
 #include <netinet/ip6.h>
@@ -15,6 +17,7 @@
 #include <netinet/udp.h>
 #include <netinet/ip_icmp.h>
 #include <net/if_arp.h>
+#include <netinet/if_ether.h>
 #include <arpa/inet.h>
 #include <stdio.h>
 #include <stdlib.h>

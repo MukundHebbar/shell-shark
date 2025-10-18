@@ -21,7 +21,32 @@ int main() {
     }
 
     while (1) { // Loop to keep the menu running
+        // Check global EOF flag before prompting for input
+        extern volatile sig_atomic_t g_eof_received;
+        if (g_eof_received) {
+            printf("\nEOF detected (Ctrl+D). Exiting C-Shark...\n");
+            if (device) free(device);
+            // Free any stored packets before exiting
+            for (int i = 0; i < stored_packet_count; i++) {
+                free(packet_storage[i]->data);
+                free(packet_storage[i]);
+            }
+            return 0;
+        }
+        
         int mode = get_mode();
+        
+        // Check if EOF was received in get_mode
+        if (mode == -2 || g_eof_received) {
+            printf("\nEOF detected (Ctrl+D). Exiting C-Shark...\n");
+            if (device) free(device);
+            // Free any stored packets before exiting
+            for (int i = 0; i < stored_packet_count; i++) {
+                free(packet_storage[i]->data);
+                free(packet_storage[i]);
+            }
+            return 0;
+        }
 
         switch (mode) {
             case 1: // Sniff All

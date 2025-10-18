@@ -26,7 +26,12 @@ extern int stored_packet_count;
 // Add this declaration for a global pcap handle
 extern pcap_t *g_pcap_handle;
 
-void handle_sigint(int signal) ; 
+// Global flag to track if EOF (Ctrl+D) was received - triggers immediate program exit
+extern volatile sig_atomic_t g_eof_received;
+
+void handle_sigint(int signal) ;
+int check_stdin_eof();
+void set_eof_flag();
 
 /* LLM Generated */
 // Add this new function prototype for re-parsing a single packet
@@ -50,5 +55,7 @@ void parse_ipv4_header(const uint8_t *packet);
 void parse_ipv6_header(const uint8_t *packet);
 void parse_payload(uint16_t ip_total_len, uint32_t ip_header_len, uint32_t tcp_header_len, const uint8_t *tcp_segment);
 void parse_udp_header(const uint8_t *ip_packet, uint32_t ip_header_len);
+void parse_arp_header(const uint8_t *packet);
+
 
 #endif

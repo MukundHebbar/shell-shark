@@ -5,6 +5,10 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "sleeplock.h"
+#include "fs.h"
+#include "file.h"
+#include "stat.h"
 
 struct cpu cpus[NCPU];
 
@@ -55,6 +59,16 @@ procinit(void)
       initlock(&p->lock, "proc");
       p->state = UNUSED;
       p->kstack = KSTACK((int) (p - proc));
+      // Initialize swap & logging metadata
+      p->swapfile = 0;
+      memset(p->swapmap, 0, sizeof(p->swapmap));
+      memset(p->seqmap, 0, sizeof(p->seqmap));
+      p->fifo_head = 0;
+      p->fifo_tail = 0;
+      p->seq_counter = 0;
+      p->last_victim_seq = 0;
+      p->heap_start = 0;
+      p->stack_top = 0;
   }
 }
 
@@ -125,13 +139,6 @@ found:
   p->pid = allocpid();
   p->state = USED;
 
-  // initialize lazy-loading fields
-  p->elf = 0;
-  p->nsegs = 0;
-  p->stackbase = 0;
-  // resident sequence starts at 0 for each process
-  p->res_seq = 0;
-
   // Allocate a trapframe page.
   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
     freeproc(p);
@@ -153,6 +160,10 @@ found:
   p->context.ra = (uint64)forkret;
   p->context.sp = p->kstack + PGSIZE;
 
+  // Initialize per-process swap metadata.
+  p->swapfile = 0;
+  memset(p->swapmap, 0, sizeof(p->swapmap));
+  
   return p;
 }
 
@@ -170,12 +181,23 @@ freeproc(struct proc *p)
   p->pagetable = 0;
   p->sz = 0;
 
-  // release any retained executable inode used for lazy loading
-  if(p->elf){
-    iput(p->elf);
-    p->elf = 0;
+  // drop reference to executable inode if present
+  if (p->exec) {
+    iput(p->exec);
+    p->exec = 0;
   }
 
+  // drop reference to swapfile inode if present
+  if (p->swapfile) {
+    // iput may free the inode; do it inside a filesystem transaction.
+    begin_op();
+    iput(p->swapfile);
+    p->swapfile = 0;
+    end_op();
+  }
+  // clear swapmap
+  memset(p->swapmap, 0, sizeof(p->swapmap));
+  
   p->pid = 0;
   p->parent = 0;
   p->name[0] = 0;
@@ -290,19 +312,6 @@ kfork(void)
   }
   np->sz = p->sz;
 
-  // If parent had an executable retained for lazy loading, copy that reference
-  // and the recorded ELF segments metadata so the child can fault in pages too.
-  np->nsegs = p->nsegs;
-  for(int si = 0; si < p->nsegs; si++){
-    np->segs[si] = p->segs[si];
-  }
-  if(p->elf){
-    np->elf = idup(p->elf);
-  }
-  np->stackbase = p->stackbase;
-  // reset sequence counter for new child process
-  np->res_seq = 0;
-
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
 
@@ -314,6 +323,19 @@ kfork(void)
     if(p->ofile[i])
       np->ofile[i] = filedup(p->ofile[i]);
   np->cwd = idup(p->cwd);
+
+  // Duplicate executable metadata so child can lazy-load same segments.
+  if (p->exec) {
+    np->exec = idup(p->exec);
+    np->elf_entry = p->elf_entry;
+    np->elf_phoff = p->elf_phoff;
+    np->elf_phnum = p->elf_phnum;
+  } else {
+    np->exec = 0;
+    np->elf_entry = 0;
+    np->elf_phoff = 0;
+    np->elf_phnum = 0;
+  }
 
   safestrcpy(np->name, p->name, sizeof(p->name));
 
@@ -371,6 +393,52 @@ kexit(int status)
   iput(p->cwd);
   end_op();
   p->cwd = 0;
+
+  // Remove per-process swap file if it exists: "/pgswpNNNNN"
+  if (p->swapfile) {
+    char pathsw[MAXPATH];
+    char name[DIRSIZ];
+    int d;
+    int pid = p->pid;
+    // build "/pgswp" + 5 digits
+    pathsw[0] = '/'; pathsw[1] = 'p'; pathsw[2] = 'g'; pathsw[3] = 's'; pathsw[4] = 'w'; pathsw[5] = 'p';
+    int tmp = pid;
+    char digs[5];
+    for(d = 4; d >= 0; d--){
+      digs[d] = '0' + (tmp % 10);
+      tmp /= 10;
+    }
+    for(d = 0; d < 5; d++)
+      pathsw[6 + d] = digs[d];
+    pathsw[11] = 0;
+
+    begin_op();
+    struct inode *dp;
+    struct inode *ip;
+    uint off;
+    if ((dp = nameiparent(pathsw, name)) != 0) {
+      ilock(dp);
+      if ((ip = dirlookup(dp, name, &off)) != 0) {
+        ilock(ip);
+        // remove dir entry
+        struct dirent de;
+        memset(&de, 0, sizeof(de));
+        if (writei(dp, 0, (uint64)&de, off, sizeof(de)) != sizeof(de))
+          panic("kexit: remove swapfile writei");
+        if (ip->type != T_DIR) {
+          ip->nlink--;
+          iupdate(ip);
+        }
+        iunlockput(ip);
+      }
+      iunlockput(dp);
+    }
+
+    // drop our held reference to the swapfile inode INSIDE transaction
+    iput(p->swapfile);
+    p->swapfile = 0;
+    end_op();
+  }
 
   acquire(&wait_lock);
 
@@ -509,7 +577,7 @@ sched(void)
   if(p->state == RUNNING)
     panic("sched RUNNING");
   if(intr_get())
-    panic("sched interruptible"); 
+    panic("sched interruptible");
 
   intena = mycpu()->intena;
   swtch(&p->context, &mycpu()->context);

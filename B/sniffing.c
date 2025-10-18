@@ -10,6 +10,44 @@
 struct stored_packet* packet_storage[MAX_PACKETS];
 int stored_packet_count = 0;
 
+// Global flag to track EOF (Ctrl+D) - when set, program exits immediately
+volatile sig_atomic_t g_eof_received = 0;
+
+// Function to set the EOF flag (for direct program exit)
+void set_eof_flag() {
+    g_eof_received = 1;
+}
+
+// Function to check for EOF on stdin using select with timeout
+int check_stdin_eof() {
+    fd_set readfds;
+    struct timeval tv;
+    
+    FD_ZERO(&readfds);
+    FD_SET(STDIN_FILENO, &readfds);
+    
+    // Set timeout to 0 for non-blocking check
+    tv.tv_sec = 0;
+    tv.tv_usec = 0;
+    
+    int ret = select(STDIN_FILENO + 1, &readfds, NULL, NULL, &tv);
+    
+    if (ret > 0 && FD_ISSET(STDIN_FILENO, &readfds)) {
+        // Data available on stdin, check if it's EOF
+        char c;
+        int n = read(STDIN_FILENO, &c, 1);
+        if (n == 0) {
+            // EOF detected - set global flag for immediate exit
+            g_eof_received = 1;
+            return 1;
+        } else if (n > 0) {
+            // Put the character back (simplification - we just ignore it)
+            // In a real implementation, you might want to handle this better
+        }
+    }
+    
+    return 0;
+}
 
 void handle_sigint(int signal) {
     if (g_pcap_handle != NULL) {
@@ -17,6 +55,50 @@ void handle_sigint(int signal) {
         pcap_breakloop(g_pcap_handle);
     }
 }
+
+void parse_arp_header(const uint8_t *packet) {
+    // Cast packet to the standard ARP header structure
+    const struct ether_arp *arp_header = (const struct ether_arp *)packet;
+
+    // Line 1: Operation, Sender IP, Target IP
+    uint16_t op = ntohs(arp_header->ea_hdr.ar_op);
+    printf("L3 (ARP): Operation: ");
+    switch(op) {
+        case ARPOP_REQUEST:
+            printf("Request (%u)", op);
+            break;
+        case ARPOP_REPLY:
+            printf("Reply (%u)", op);
+            break;
+        default:
+            printf("Unknown (%u)", op);
+            break;
+    }
+    printf(" | Sender IP: %u.%u.%u.%u | Target IP: %u.%u.%u.%u\n",
+           arp_header->arp_spa[0], arp_header->arp_spa[1],
+           arp_header->arp_spa[2], arp_header->arp_spa[3],
+           arp_header->arp_tpa[0], arp_header->arp_tpa[1],
+           arp_header->arp_tpa[2], arp_header->arp_tpa[3]);
+
+    // Line 2: Sender MAC, Target MAC
+    printf("Sender MAC: ");
+    for (int i = 0; i < ETHER_ADDR_LEN; i++) {
+        printf("%02x%s", arp_header->arp_sha[i], (i < ETHER_ADDR_LEN - 1) ? ":" : "");
+    }
+    printf(" | Target MAC: ");
+    for (int i = 0; i < ETHER_ADDR_LEN; i++) {
+        printf("%02x%s", arp_header->arp_tha[i], (i < ETHER_ADDR_LEN - 1) ? ":" : "");
+    }
+    printf("\n");
+
+    // Line 3: HW Type, Proto Type, HW Len, Proto Len
+    printf("HW Type: %u | Proto Type: 0x%04x | HW Len: %u | Proto Len: %u\n",
+           ntohs(arp_header->ea_hdr.ar_hrd),
+           ntohs(arp_header->ea_hdr.ar_pro),
+           arp_header->ea_hdr.ar_hln,
+           arp_header->ea_hdr.ar_pln);
+}
+
 
 void packet_handler_all(uint8_t* user_data, const struct pcap_pkthdr *pkthdr, const uint8_t *packet) {
     // Cast the user_data back to its original type (a counter)
@@ -117,6 +199,7 @@ switch (type) {
         break;
     case 0x0806: // ARP
         printf("ARP (0x%04x)\n", type);
+        parse_arp_header(packet + 14);
         break;
     case 0x86DD: // IPv6
         printf("IPv6 (0x%04x)\n", type);
@@ -146,6 +229,8 @@ void start_sniffing(const char *device_name, int mode) {
     args.mode = mode;
     args.filter_exp = NULL; // Will be set if mode is 2
 
+    // Reset EOF flag
+    g_eof_received = 0;
 
     // --- ADD THIS BLOCK TO CLEAR THE PREVIOUS SESSION ---
     printf("Clearing previous session data...\n");
@@ -156,12 +241,12 @@ void start_sniffing(const char *device_name, int mode) {
     }
     stored_packet_count = 0; // Reset the counter
 
-    // 1. Open the device for capturing
+    // 1. Open the device for capturing with 1 second timeout
     handle = pcap_open_live(device_name, BUFSIZ, 1, 1000, errbuf);
     if (handle == NULL) {
         fprintf(stderr, "Could not open device %s: %s\n", device_name, errbuf);
         return;
-    } 
+    }
 
 
      // --- ADD THIS LINE ---
@@ -174,6 +259,7 @@ void start_sniffing(const char *device_name, int mode) {
         args.filter_exp = filter_exp; // Store filter in our struct
         if (filter_exp == NULL) {
             pcap_close(handle);
+            g_pcap_handle = NULL;
             return; // Exit if filter selection was invalid
         }
 
@@ -183,6 +269,7 @@ void start_sniffing(const char *device_name, int mode) {
         if (pcap_compile(handle, &fp, filter_exp, 0, PCAP_NETMASK_UNKNOWN) == -1) {
             fprintf(stderr, "Couldn't parse filter %s: %s\n", filter_exp, pcap_geterr(handle));
             pcap_close(handle);
+            g_pcap_handle = NULL;
             return;
         }
 
@@ -190,6 +277,7 @@ void start_sniffing(const char *device_name, int mode) {
         if (pcap_setfilter(handle, &fp) == -1) {
             fprintf(stderr, "Couldn't install filter %s: %s\n", filter_exp, pcap_geterr(handle));
             pcap_close(handle);
+            g_pcap_handle = NULL;
             return;
         }
         
@@ -197,13 +285,35 @@ void start_sniffing(const char *device_name, int mode) {
         pcap_freecode(&fp);
     }
 
-    // 3. Start the capture loop
+    // 3. Start the capture loop with polling for EOF
     printf("Sniffing started on %s... Press Ctrl+C/Ctrl+D to stop.\n", device_name);
-    pcap_loop(handle, -1, packet_handler_all, (uint8_t *)&args);
+    
+    // Use pcap_dispatch instead of pcap_loop to allow periodic checking for EOF
+    while (!g_eof_received) {
+        // Process packets for up to 1 second
+        int result = pcap_dispatch(handle, -1, packet_handler_all, (uint8_t *)&args);
+        
+        if (result == -1) {
+            // Error occurred
+            fprintf(stderr, "Error reading packets: %s\n", pcap_geterr(handle));
+            break;
+        } else if (result == -2) {
+            // pcap_breakloop was called (Ctrl+C)
+            break;
+        }
+        
+        // Check for EOF on stdin
+        if (check_stdin_eof()) {
+            printf("\nEOF detected (Ctrl+D). Stopping capture...\n");
+            g_eof_received = 1;
+            break;
+        }
+    }
 
     // 4. Clean up
     printf("\nSniffing finished. Closing handle.\n");
     pcap_close(handle);
+    g_pcap_handle = NULL;
 }
 
 /* LLM Generated  stop */
@@ -571,7 +681,7 @@ void reparse_packet(int id, const struct pcap_pkthdr *pkthdr, const uint8_t *pac
     uint8_t l4_protocol = 0;
     uint16_t ip_total_len = 0;
 
-    // --- Layer 3: IP Header ---
+    // --- Layer 3: IP Header or ARP ---
     if (ether_type == 0x0800) { // IPv4
         const struct ip *ip_header = (const struct ip *)l3_packet;
         l3_header_len = ip_header->ip_hl * 4;
@@ -602,6 +712,53 @@ void reparse_packet(int id, const struct pcap_pkthdr *pkthdr, const uint8_t *pac
          if (l4_protocol == IPPROTO_TCP) printf("(TCP)\n");
         else if (l4_protocol == IPPROTO_UDP) printf("(UDP)\n");
         else printf("(Unknown)\n");
+    } else if (ether_type == 0x0806) { // ARP
+        const struct ether_arp *arp_header = (const struct ether_arp *)l3_packet;
+        l3_header_len = 28; // ARP header is 28 bytes
+        
+        printf("\n--- ARP HEADER (Layer 3) ---\n");
+        printf("Bytes: 14 - 41\n");
+        
+        uint16_t op = ntohs(arp_header->ea_hdr.ar_op);
+        printf("  Operation: ");
+        switch(op) {
+            case ARPOP_REQUEST:
+                printf("Request (%u)\n", op);
+                break;
+            case ARPOP_REPLY:
+                printf("Reply (%u)\n", op);
+                break;
+            default:
+                printf("Unknown (%u)\n", op);
+                break;
+        }
+        
+        printf("  Hardware Type: %u | Protocol Type: 0x%04x\n",
+               ntohs(arp_header->ea_hdr.ar_hrd),
+               ntohs(arp_header->ea_hdr.ar_pro));
+        printf("  Hardware Length: %u | Protocol Length: %u\n",
+               arp_header->ea_hdr.ar_hln,
+               arp_header->ea_hdr.ar_pln);
+        
+        printf("  Sender MAC: ");
+        for (int i = 0; i < ETHER_ADDR_LEN; i++) {
+            printf("%02x%s", arp_header->arp_sha[i], (i < ETHER_ADDR_LEN - 1) ? ":" : "");
+        }
+        printf("\n  Sender IP: %u.%u.%u.%u\n",
+               arp_header->arp_spa[0], arp_header->arp_spa[1],
+               arp_header->arp_spa[2], arp_header->arp_spa[3]);
+        
+        printf("  Target MAC: ");
+        for (int i = 0; i < ETHER_ADDR_LEN; i++) {
+            printf("%02x%s", arp_header->arp_tha[i], (i < ETHER_ADDR_LEN - 1) ? ":" : "");
+        }
+        printf("\n  Target IP: %u.%u.%u.%u\n",
+               arp_header->arp_tpa[0], arp_header->arp_tpa[1],
+               arp_header->arp_tpa[2], arp_header->arp_tpa[3]);
+        
+        // ARP has no Layer 4 or payload, so skip the rest
+        printf("\n--- END OF PACKET ANALYSIS ---\n");
+        return;
     }
 
     // --- Layer 4: Transport Header ---

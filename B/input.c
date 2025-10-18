@@ -44,8 +44,18 @@ char* select_device() {
     // 3. Get user input
     int choice = 0;
     printf("\nSelect an interface to sniff (1-%d): ", i);
-    if (scanf("%d", &choice) != 1 || choice < 1 || choice > i) {
-        printf( "Invalid selection.\n");
+    int result = scanf("%d", &choice);
+    
+    if (result == EOF) {
+        printf("\nEOF detected (Ctrl+D). Exiting program...\n");
+        extern void set_eof_flag();
+        set_eof_flag();
+        pcap_freealldevs(alldevs);
+        return NULL;
+    }
+    
+    if (result != 1 || choice < 1 || choice > i) {
+        printf("Invalid selection.\n");
         pcap_freealldevs(alldevs); // Clean up before returning
         return NULL;
     }
@@ -74,6 +84,12 @@ char* select_device() {
 /* LLM Generated */
 
 int get_mode() {
+    // Check if EOF flag is already set (from packet capture)
+    extern volatile sig_atomic_t g_eof_received;
+    if (g_eof_received) {
+        return -2; // Return EOF signal immediately
+    }
+    
     printf("\n--- Main Menu ---\n");
     printf("1. Start Sniffing (All Packets)\n");
     printf("2. Start Sniffing (With Filters)\n");
@@ -82,9 +98,24 @@ int get_mode() {
     printf("Enter your choice (1-4): ");
 
     int choice = 0;
-    if (scanf("%d", &choice) != 1) {
+    int result = scanf("%d", &choice);
+    
+    if (result == EOF) {
+        // EOF detected (Ctrl+D) - set global flag
+        extern void set_eof_flag();
+        set_eof_flag();
+        return -2; // Special return value for EOF
+    }
+    
+    if (result != 1) {
         // Clear the input buffer in case of non-integer input
-        while (getchar() != '\n');
+        int c;
+        while ((c = getchar()) != '\n' && c != EOF);
+        if (c == EOF) {
+            extern void set_eof_flag();
+            set_eof_flag();
+            return -2; // EOF during cleanup
+        }
         return -1; // Invalid choice
     }
 
@@ -106,7 +137,16 @@ const char* get_filter_expression() {
     printf("6. DNS (port 53)\n");
     printf("Enter filter choice (1-6): ");
 
-    if (scanf("%d", &choice) != 1) {
+    int result = scanf("%d", &choice);
+    
+    if (result == EOF) {
+        printf("\nEOF detected (Ctrl+D). Exiting program...\n");
+        extern void set_eof_flag();
+        set_eof_flag();
+        return NULL; // EOF detected
+    }
+    
+    if (result != 1) {
         return NULL; // Non-integer input
     }
 

@@ -8,6 +8,10 @@
 #include "proc.h"
 #include "fs.h"
 
+uint64
+fifo_enqueue(struct proc *p, uint64 va);
+
+
 /*
  * the kernel's page table.
  */
@@ -98,8 +102,8 @@ pte_t *
 walk(pagetable_t pagetable, uint64 va, int alloc)
 {
   if(va >= MAXVA)
-    //panic("walk"); return zero instead of panicking here.
-    return 0;
+    panic("walk");
+
   for(int level = 2; level > 0; level--) {
     pte_t *pte = &pagetable[PX(level, va)];
     if(*pte & PTE_V) {
@@ -107,7 +111,7 @@ walk(pagetable_t pagetable, uint64 va, int alloc)
     } else {
       if(!alloc || (pagetable = (pde_t*)kalloc()) == 0)
         return 0;
-      memset(pagetable, 0, PGSIZE); // all entries within the page table are marked as zero,  thus fetching any entry from this page gives NULL
+      memset(pagetable, 0, PGSIZE);
       *pte = PA2PTE(pagetable) | PTE_V;
     }
   }
@@ -162,8 +166,13 @@ mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
   for(;;){
     if((pte = walk(pagetable, a, 1)) == 0)
       return -1;
-    if(*pte & PTE_V)
+    // Only panic if trying to remap a valid (resident) page
+    // Allow mapping over a swapped PTE (PTE_S set, PTE_V clear)
+    if(*pte & PTE_V) {
+      // PTE is valid - this is a real remap, panic
       panic("mappages: remap");
+    }
+    // If PTE was swapped (!PTE_V but has other bits), we can overwrite it
     *pte = PA2PTE(pa) | perm | PTE_V;
     if(a == last)
       break;
@@ -218,6 +227,7 @@ uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm)
 {
   char *mem;
   uint64 a;
+  struct proc *p = myproc();
 
   if(newsz < oldsz)
     return oldsz;
@@ -234,6 +244,10 @@ uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm)
       kfree(mem);
       uvmdealloc(pagetable, a, oldsz);
       return 0;
+    }
+    // Add the page to FIFO queue and log it as resident
+    if (p) {
+      fifo_enqueue(p, a);
     }
   }
   return newsz;
@@ -333,7 +347,9 @@ uvmclear(pagetable_t pagetable, uint64 va)
   pte = walk(pagetable, va, 0);
   if(pte == 0)
     panic("uvmclear");
-  *pte &= ~PTE_U;
+  // For guard pages, completely clear the PTE to make it unmapped
+  // This prevents the "mappages: remap" panic when vmfault tries to allocate
+  *pte = 0;
 }
 
 // Copy from kernel to user.
@@ -349,7 +365,6 @@ copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
     va0 = PGROUNDDOWN(dstva);
     if(va0 >= MAXVA)
       return -1;
-  
     pa0 = walkaddr(pagetable, va0);
     if(pa0 == 0) {
       if((pa0 = vmfault(pagetable, va0, 0)) == 0) {
@@ -384,6 +399,8 @@ copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len)
 
   while(len > 0){
     va0 = PGROUNDDOWN(srcva);
+    if(va0 >= MAXVA)
+      return -1;
     pa0 = walkaddr(pagetable, va0);
     if(pa0 == 0) {
       if((pa0 = vmfault(pagetable, va0, 0)) == 0) {
@@ -414,11 +431,11 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
 
   while(got_null == 0 && max > 0){
     va0 = PGROUNDDOWN(srcva);
+    if(va0 >= MAXVA)
+      return -1;
     pa0 = walkaddr(pagetable, va0);
-    if(pa0 == 0) {
-      if((pa0 = vmfault(pagetable, va0, 0)) == 0)
-        return -1;
-    }
+    if(pa0 == 0)
+      return -1;
     n = PGSIZE - (srcva - va0);
     if(n > max)
       n = max;
@@ -447,116 +464,513 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
   }
 }
 
-// allocate and map user memory on demand.
-// - text/data segments: load from the executable inode recorded in proc (file-backed).
-// - heap (sbrk): allocate zero-filled page on first access.
-// - stack: allocate zero-filled page if faulting address is inside the stack region.
-// returns 0 if va is invalid or already mapped, or if out of physical memory,
-// and returns physical address (kernel pointer) on success.
+//helper to read the swap slot 
+int
+read_swap_slot(struct proc *p, int slot, char *kpa)
+{
+  if (p == 0 || p->swapfile == 0)
+    return -1;
+  ilock(p->swapfile);
+  int r = readi(p->swapfile, 0, (uint64)kpa, ((uint64)slot) * PGSIZE, PGSIZE);
+  iunlock(p->swapfile);
+  return (r == PGSIZE) ? 0 : -1;
+}
+
+
+
+// allocate and map user memory if process is referencing a page
+// that was lazily allocated in sys_sbrk().
+// returns 0 if va is invalid or already mapped, or if
+// out of physical memory, and physical address if successful.
 uint64
 vmfault(pagetable_t pagetable, uint64 va, int read)
 {
+  // read: 0 = generic (copyin/copyout), 1 = load fault, 2 = instruction fault
   uint64 mem;
   struct proc *p = myproc();
 
-  // round down to page
+  // Normalize address to page boundary first.
   va = PGROUNDDOWN(va);
 
-  // If already mapped, nothing to do.
-  if(ismapped(pagetable, va))
+  // Reject addresses >= MAXVA immediately
+  if(va >= MAXVA)
     return 0;
 
-  // Check if fault is within the user stack region.
-  if(p->stackbase && va >= p->stackbase && va < p->stackbase + USERSTACK*PGSIZE){
-    mem = (uint64) kalloc();
-    if(mem == 0)
+  // Always log the pagefault event first (per auditing rules).
+  const char *access = (read == 2) ? "exec" : ((read == 1) ? "read" : "write");
+  const char *cause = "heap"; // default, refine below
+
+  // If PTE exists and marks swapped, that's a swap cause.
+  pte_t *maybe_pte = walk(pagetable, va, 0);
+  if (maybe_pte && PTE_IS_SWAPPED(*maybe_pte)) {
+    cause = "swap";
+  } else {
+    // Check if this is within the stack region (for cause determination only)
+    // Use the recorded p->stack_top (set by exec) rather than p->sz which may be
+    // modified by sbrk/grow and would wrongly move the guard page. Stack region is:
+    //   guard page = [stack_top - (USERSTACK+1)*PGSIZE, stack_top - USERSTACK*PGSIZE)
+    //   valid stack = [stack_top - USERSTACK*PGSIZE, stack_top)
+    if (p->stack_top > 0 && p->stack_top > (USERSTACK+1)*PGSIZE) {
+      uint64 stack_guard = p->stack_top - (USERSTACK+1)*PGSIZE;
+      uint64 stack_top = p->stack_top;
+      
+      // Check if fault is on the guard page itself
+      if (va >= stack_guard && va < (stack_guard + PGSIZE)) {
+        // This is the guard page - reject access
+        printf("[pid %d] KILL invalid-access va=0x%lx access=%s\n", p->pid, va, access);
+        return 0;
+      }
+      
+      // Valid stack pages are from (guard + PGSIZE) to stack_top
+      if (va >= (stack_guard + PGSIZE) && va < stack_top) {
+        cause = "stack";
+      }
+    }
+    
+    // Check executable segments for exec-causes
+    if (read == 2 && p->exec) {
+      struct proghdr ph;
+      ilock(p->exec);
+      for (int i = 0; i < p->elf_phnum; i++) {
+        if (readi(p->exec, 0, (uint64)&ph, p->elf_phoff + i * sizeof(ph), sizeof(ph))
+            != sizeof(ph))
+          break;
+        if (ph.type != ELF_PROG_LOAD)
+          continue;
+        uint64 seg_start = ph.vaddr;
+        uint64 seg_end = ph.vaddr + ph.memsz;
+        if (va >= seg_start && va < seg_end) {
+          cause = "exec";
+          break;
+        }
+      }
+      iunlock(p->exec);
+    }
+  }
+
+  printf("[pid %d] PAGEFAULT va=0x%lx access=%s cause=%s p->sz=0x%lx\n", p->pid, va, access, cause, p->sz);
+
+  // Check bounds: reject if outside heap or stack regions.
+  // Allow accesses within the heap [0, p->sz) OR within the stack region recorded in p->stack_top.
+  int in_stack = 0;
+  if (p->stack_top > 0 && p->stack_top > (USERSTACK+1)*PGSIZE) {
+    uint64 stack_guard = p->stack_top - (USERSTACK+1)*PGSIZE;
+    uint64 stack_start = stack_guard + PGSIZE;
+    uint64 stack_end = p->stack_top;
+    if (va >= stack_start && va < stack_end) {
+      in_stack = 1;
+    }
+  }
+  if (va >= p->sz && !in_stack) {
+    printf("[pid %d] KILL invalid-access va=0x%lx access=%s (va >= p->sz=0x%lx)\n", p->pid, va, access, p->sz);
+    return 0;
+  }
+
+  // Helper forward declarations (local static functions are below).
+  extern int swap_slot_alloc(struct proc *p);
+  extern void swap_slot_free(struct proc *p, int slot);
+
+  // If there's an existing PTE, inspect it.
+  pte_t *pte = walk(pagetable, va, 0);
+  if (pte && (*pte & PTE_V) && (*pte & PTE_U)) {
+    uint64 pa = PTE2PA(*pte);
+
+    // If this is an instruction fetch fault but the page lacks X,
+    // and the page belongs to an ELF loadable segment, try to populate
+    // the page from the executable and set execute permission.
+    if (read == 2 && ((*pte & PTE_X) == 0)) {
+      if (p->exec) {
+        struct proghdr ph;
+        ilock(p->exec);
+        for (int i = 0; i < p->elf_phnum; i++) {
+          if (readi(p->exec, 0, (uint64)&ph, p->elf_phoff + i * sizeof(ph), sizeof(ph))
+              != sizeof(ph)) {
+            // couldn't read program header; stop scanning
+            iunlock(p->exec);
+            break;
+          }
+          if (ph.type != ELF_PROG_LOAD)
+            continue;
+          uint64 seg_start = ph.vaddr;
+          uint64 seg_end = ph.vaddr + ph.memsz;
+          if (va >= seg_start && va < seg_end) {
+            // This page belongs to the segment. Read file-backed bytes into the
+            // existing physical page, then update the PTE flags to include X.
+            char *kpa = (char*)pa;
+            // zero before reading just in case
+            memset(kpa, 0, PGSIZE);
+
+            uint64 page_offset_in_seg = va - ph.vaddr;
+            uint64 file_bytes_remaining = 0;
+            if (ph.filesz > page_offset_in_seg)
+              file_bytes_remaining = ph.filesz - page_offset_in_seg;
+            uint64 n = file_bytes_remaining < PGSIZE ? file_bytes_remaining : PGSIZE;
+            if (n > 0) {
+              uint64 file_off = ph.off + page_offset_in_seg;
+              if (readi(p->exec, 0, (uint64)kpa, file_off, n) != n) {
+                iunlock(p->exec);
+                return 0;
+              }
+            }
+
+            int perm = PTE_U | PTE_R;
+            if (ph.flags & ELF_PROG_FLAG_EXEC) perm |= PTE_X;
+            if (ph.flags & ELF_PROG_FLAG_WRITE) perm |= PTE_W;
+
+            // Update PTE atomically to include execute (and other) permissions.
+            *pte = PA2PTE(pa) | perm | PTE_V;
+            iunlock(p->exec);
+            // Ensure TLB coherence then record this resident page in FIFO.
+            sfence_vma();
+            // Log LOADEXEC before making resident
+            printf("[pid %d] LOADEXEC va=0x%lx\n", p->pid, va);
+            fifo_enqueue(p, va);
+            return pa;
+          }
+        }
+        iunlock(p->exec);
+      }
+      // Not part of executable segment or couldn't make executable.
       return 0;
-    memset((void *)mem, 0, PGSIZE);
-    if(mappages(pagetable, va, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0){
+    }
+
+    // Already mapped and suitable for access.
+    return PTE2PA(*pte);
+  }
+
+  // If PTE exists and marks swapped, bring it back from the swapfile.
+  if (pte && PTE_IS_SWAPPED(*pte)) {
+    int slot = (int)PTE2SWAP_SLOT(*pte);
+
+    // Allocate physical memory (evict if necessary).
+    mem = (uint64)kalloc();
+    if (mem == 0) {
+      // Memory full: log and try eviction
+      printf("[pid %d] MEMFULL\n", p->pid);
+      // The eviction code may perform disk I/O and sleep; enable interrupts
+      // so that device interrupts and wakeups can proceed while we block.
+      intr_on();
+      extern uint64 evict_one_page(struct proc *p);
+      mem = evict_one_page(p);
+      intr_off();
+
+      if (mem == 0)
+        return 0;
+    }
+
+    // The following read from the swapfile may sleep while waiting for disk I/O.
+    // Enable interrupts around it to allow the disk interrupt handler to run.
+    intr_on();
+    int read_ok = read_swap_slot(p, slot, (char*)mem);
+    intr_off();
+    if (read_ok != 0) {
+      // read failed -> release frame and fail the fault.
       kfree((void*)mem);
       return 0;
     }
-    // Log allocation and resident record
-    printf("[pid %d] ALLOC va=0x%lx\n", p->pid, va);
-    p->res_seq = p->res_seq + 1;
-    printf("[pid %d] RESIDENT va=0x%lx seq=%d\n", p->pid, va, p->res_seq);
+
+    // Capture permission bits stored in the swapped PTE.
+    int perm = PTE_FLAGS(*pte) & (PTE_U | PTE_R | PTE_W | PTE_X);
+
+    // Atomically install PTE while guarding against races on pte changes.
+    acquire(&p->lock);
+    // Re-check that the PTE still refers to the same swap slot.
+    if (!PTE_IS_SWAPPED(*pte) || (int)PTE2SWAP_SLOT(*pte) != slot) {
+      // Mapping changed concurrently; do not install. Release and fail so caller may retry.
+      release(&p->lock);
+      kfree((void*)mem);
+      return 0;
+    }
+    // Install the PTE as a valid mapping to the physical page and clear A/D bits.
+    *pte = PA2PTE(mem) | perm | PTE_V;
+    *pte &= ~((pte_t)PTE_A | (pte_t)PTE_D);
+    release(&p->lock);
+
+    // Free the swap slot now that the page is resident.
+    swap_slot_free(p, slot);
+
+    // Log swapin before making resident
+    printf("[pid %d] SWAPIN va=0x%lx slot=%d\n", p->pid, va, slot);
+
+    // Ensure TLB coherence then record this resident page in FIFO.
+    sfence_vma();
+    fifo_enqueue(p, va);
     return mem;
   }
 
-  // If the faulting address is beyond the process heap/segments, it's invalid.
-  if (va >= p->sz)
-    return 0;
-
-  // Check if the address lies inside one of the ELF-recorded segments (file-backed).
-  // Only attempt file-backed load if we retained an executable inode.
-  if(p->elf){
-    for(int i = 0; i < p->nsegs; i++){
-      uint64 seg_va = p->segs[i].vaddr;
-      uint64 seg_memsz = p->segs[i].memsz;
-      uint64 seg_filesz = p->segs[i].filesz;
-      uint64 seg_off = p->segs[i].off;
-      int seg_flags = p->segs[i].flags;
-
-      if(va >= seg_va && va < seg_va + seg_memsz){
-        // file-backed page (or partially file-backed)
-        mem = (uint64) kalloc();
-        if(mem == 0)
-          return 0;
+  // Not mapped yet. If instruction fault, only satisfy it if the page is part
+  // of an ELF loadable segment; do not create anon executable pages.
+  if (p->exec) {
+    struct proghdr ph;
+    ilock(p->exec);
+    for (int i = 0; i < p->elf_phnum; i++) {
+      if (readi(p->exec, 0, (uint64)&ph, p->elf_phoff + i * sizeof(ph), sizeof(ph))
+          != sizeof(ph)) {
+        // couldn't read program header; stop scanning
+        iunlock(p->exec);
+        break;
+      }
+      if (ph.type != ELF_PROG_LOAD)
+        continue;
+      uint64 seg_start = ph.vaddr;
+      uint64 seg_end = ph.vaddr + ph.memsz;
+      if (va >= seg_start && va < seg_end) {
+        // This page belongs to the segment. Allocate a physical page and read file bytes.
+        mem = (uint64)kalloc();
+        if (mem == 0) {
+          // Memory full: log and try eviction
+          printf("[pid %d] MEMFULL\n", p->pid);
+          iunlock(p->exec);
+          // try eviction
+          extern uint64 evict_one_page(struct proc *p);
+          mem = evict_one_page(p);
+          if (mem == 0)
+            return 0;
+        }
         memset((void*)mem, 0, PGSIZE);
 
-        uint64 page_offset = va - seg_va;
-        // how many bytes to read from file for this page
-        uint64 toread = 0;
-        if(page_offset < seg_filesz){
-          uint64 avail = seg_filesz - page_offset;
-          toread = avail < PGSIZE ? avail : PGSIZE;
-        }
-
-        if(toread > 0){
-          // read file-backed portion
-          ilock(p->elf);
-          if(readi(p->elf, 0, (uint64)mem, seg_off + page_offset, toread) != (int)toread){
-            iunlock(p->elf);
+        uint64 page_offset_in_seg = va - ph.vaddr;
+        uint64 file_bytes_remaining = 0;
+        if (ph.filesz > page_offset_in_seg)
+          file_bytes_remaining = ph.filesz - page_offset_in_seg;
+        uint64 n = file_bytes_remaining < PGSIZE ? file_bytes_remaining : PGSIZE;
+        if (n > 0) {
+          uint64 file_off = ph.off + page_offset_in_seg;
+          if (readi(p->exec, 0, mem, file_off, n) != n) {
             kfree((void*)mem);
+            iunlock(p->exec);
             return 0;
           }
-          iunlock(p->elf);
         }
 
-        // map with permissions based on ELF flags
         int perm = PTE_U | PTE_R;
-        if(seg_flags & ELF_PROG_FLAG_WRITE) perm |= PTE_W;
-        if(seg_flags & ELF_PROG_FLAG_EXEC) perm |= PTE_X;
+        if (ph.flags & ELF_PROG_FLAG_EXEC) perm |= PTE_X;
+        if (ph.flags & ELF_PROG_FLAG_WRITE) perm |= PTE_W;
 
-        if(mappages(pagetable, va, PGSIZE, mem, perm) != 0){
+        if (mappages(pagetable, va, PGSIZE, mem, perm) != 0) {
           kfree((void*)mem);
+          iunlock(p->exec);
           return 0;
         }
-
-        // Log executable load (LOADEXEC) for pages belonging to ELF segments
-        printf("[pid %d] LOADEXEC va=0x%lx seg=%d\n", p->pid, va, i);
-        p->res_seq = p->res_seq + 1;
-        printf("[pid %d] RESIDENT va=0x%lx seq=%d\n", p->pid, va, p->res_seq);
-
+        iunlock(p->exec);
+        // Log LOADEXEC before enqueue
+        printf("[pid %d] LOADEXEC va=0x%lx\n", p->pid, va);
+        // enqueue into FIFO
+        fifo_enqueue(p, va);
         return mem;
       }
     }
+    iunlock(p->exec);
   }
 
-  // Otherwise it's heap/data — allocate a zeroed page with writable permissions.
+  // Fallback: anonymous zero page for heap loads/stores only.
+  // Instruction fetch faults should not reach here (handled above).
   mem = (uint64) kalloc();
-  if(mem == 0)
-    return 0;
+  if(mem == 0) {
+    // Memory full: log and try eviction
+    printf("[pid %d] MEMFULL\n", p->pid);
+    // try to evict one page from this process (FIFO)
+    extern uint64 evict_one_page(struct proc *p);
+    mem = evict_one_page(p);
+    if (mem == 0)
+      return 0;
+  }
   memset((void *) mem, 0, PGSIZE);
   if (mappages(pagetable, va, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0) {
     kfree((void *)mem);
     return 0;
   }
-  // Log allocation and resident record for heap/data pages
+  // Log ALLOC before enqueue
   printf("[pid %d] ALLOC va=0x%lx\n", p->pid, va);
-  p->res_seq = p->res_seq + 1;
-  printf("[pid %d] RESIDENT va=0x%lx seq=%d\n", p->pid, va, p->res_seq);
+  // enqueue into FIFO
+  fifo_enqueue(p, va);
   return mem;
+}
+
+/* Helper implementations for FIFO, eviction and swap I/O */
+
+/*
+ * Enqueue virtual address va into process FIFO (arrival order).
+ * Caller does not need to hold p->lock.
+ */
+uint64
+fifo_enqueue(struct proc *p, uint64 va)
+{
+  if (p == 0)
+    return 0;
+  acquire(&p->lock);
+  int idx = p->fifo_tail;
+  int next = (p->fifo_tail + 1) % SWAP_SLOTS;
+  if (next == p->fifo_head) {
+    // full: drop oldest to make room
+    p->fifo_head = (p->fifo_head + 1) % SWAP_SLOTS;
+  }
+  p->swap_fifo[idx] = va;
+  p->seqmap[idx] = ++p->seq_counter;
+  uint64 seq = p->seqmap[idx];
+  p->fifo_tail = next;
+  release(&p->lock);
+
+  // Per auditing rules, every page that becomes resident must be logged.
+  printf("[pid %d] RESIDENT va=0x%lx seq=%lu\n", p->pid, va, seq);
+  return seq;
+}
+
+/*
+ * Dequeue and return the next candidate VA for eviction in FIFO order.
+ * Returns 0 if none available.
+ * Caller must hold p->lock if required by callers; function acquires/releases lock itself.
+ */
+uint64
+fifo_peek_and_advance(struct proc *p)
+{
+  if (p == 0)
+    return 0;
+  acquire(&p->lock);
+  while (p->fifo_head != p->fifo_tail) {
+    int idx = p->fifo_head;
+    uint64 va = p->swap_fifo[idx];
+    uint64 seq = p->seqmap[idx];
+    p->fifo_head = (p->fifo_head + 1) % SWAP_SLOTS;
+    // skip stale entries (not mapped or not resident)
+    pte_t *pte = walk(p->pagetable, va, 0);
+    if (pte && (*pte & PTE_V))
+    {
+      // record last victim sequence for logging by evict_one_page
+      p->last_victim_seq = seq;
+      release(&p->lock);
+      return va;
+    }
+    // otherwise continue to next
+  }
+  release(&p->lock);
+  return 0;
+}
+
+/*
+ * Write a page to the process swap file at slot.
+ * Returns 0 on success, -1 on failure.
+ */
+int
+write_swap_slot(struct proc *p, int slot, char *kpa)
+{
+  if (p == 0 || p->swapfile == 0)
+    return -1;
+
+  begin_op();
+  ilock(p->swapfile);
+  uint64 off = ((uint64)slot) * PGSIZE;
+  int w = writei(p->swapfile, 0, (uint64)kpa, off, PGSIZE);
+  iunlock(p->swapfile);
+  end_op();
+  return (w == PGSIZE) ? 0 : -1;
+}
+
+/*
+ * Read a page from the process swap file at slot into kpa.
+ * Returns 0 on success, -1 on failure.
+ */
+
+
+/*
+ * Evict one page from process p using FIFO order.
+ * Returns a physical page frame address (pa) that can be reused, or 0 on failure.
+ *
+ * Rules:
+ *  - If victim page is clean and has a valid backing in the executable segment,
+ *    discard physical frame and return it for reuse.
+ *  - Otherwise (dirty or no valid backing), allocate a swap slot and write the page.
+ *  - If no free swap slot exists when required -> terminate process with error.
+ */
+uint64
+evict_one_page(struct proc *p)
+{
+  if (p == 0)
+    return 0;
+
+  while (1) {
+    uint64 va = fifo_peek_and_advance(p);
+    if (va == 0)
+      return 0; // no resident pages to evict
+
+    // Log the VICTIM with sequence recorded by fifo_peek_and_advance
+    printf("[pid %d] VICTIM va=0x%lx seq=%lu algo=FIFO\n", p->pid, va, p->last_victim_seq);
+
+    pte_t *pte = walk(p->pagetable, va, 0);
+    if (pte == 0 || (*pte & PTE_V) == 0)
+      continue;
+
+    uint64 pa = PTE2PA(*pte);
+    int is_dirty = ((*pte & PTE_D) != 0);
+
+    // Check if page belongs to an executable-backed segment with file bytes
+    int has_exec_backing = 0;
+    if (p->exec) {
+      struct proghdr ph;
+      ilock(p->exec);
+      for (int i = 0; i < p->elf_phnum; i++) {
+        if (readi(p->exec, 0, (uint64)&ph, p->elf_phoff + i * sizeof(ph), sizeof(ph))
+            != sizeof(ph))
+          break;
+        if (ph.type != ELF_PROG_LOAD)
+          continue;
+        uint64 seg_start = ph.vaddr;
+        uint64 seg_end = ph.vaddr + ph.memsz;
+        if (va >= seg_start && va < seg_end) {
+          uint64 page_offset_in_seg = va - ph.vaddr;
+          if (ph.filesz > page_offset_in_seg) {
+            has_exec_backing = 1;
+          }
+          break;
+        }
+      }
+      iunlock(p->exec);
+    }
+
+    // If clean and has exec backing, discard contents and reuse physical frame.
+    if (!is_dirty && has_exec_backing) {
+      // Log eviction and discard
+      printf("[pid %d] EVICT  va=0x%lx state=clean\n", p->pid, va);
+      printf("[pid %d] DISCARD va=0x%lx\n", p->pid, va);
+
+      // Clear PTE and reuse pa directly (do not call kfree).
+      *pte = 0;
+      sfence_vma();
+      return pa;
+    }
+
+    // Otherwise, must write to swap.
+    // Log eviction as dirty (needs swapout)
+    printf("[pid %d] EVICT  va=0x%lx state=dirty\n", p->pid, va);
+
+    int slot = swap_slot_alloc(p);
+    if (slot < 0) {
+      // No free swap slots: follow required flow: SWAPFULL then KILL swap-exhausted
+      printf("[pid %d] SWAPFULL\n", p->pid);
+      printf("[pid %d] KILL swap-exhausted\n", p->pid);
+      kexit(-1);
+      return 0;
+    }
+
+    // Log SWAPOUT before performing write
+    printf("[pid %d] SWAPOUT va=0x%lx slot=%d\n", p->pid, va, slot);
+
+    // Write the page to swap.
+    if (write_swap_slot(p, slot, (char*)pa) != 0) {
+      // write failed: free slot and fail
+      swap_slot_free(p, slot);
+      continue;
+    }
+
+    // Atomically update PTE to indicate swapped slot and clear valid.
+    // Preserve user/read/write/exec permission bits so we can restore them on swap-in.
+    int saved_perm = PTE_FLAGS(*pte) & (PTE_U | PTE_R | PTE_W | PTE_X);
+    *pte = SWAP_SLOT2PTE(slot) | saved_perm;
+    sfence_vma();
+
+    // Return the physical page frame for reuse.
+    return pa;
+  }
 }
 
 int
@@ -570,4 +984,57 @@ ismapped(pagetable_t pagetable, uint64 va)
     return 1;
   }
   return 0;
+}
+
+/*
+ * Swap-slot allocation helpers (first-fit) for per-process swapmap.
+ * Each process has SWAP_SLOTS slots (defined via SWAPMAP_BYTES in proc.h).
+ *
+ * swap_slot_alloc: finds the first free bit in p->swapmap, marks it used,
+ * and returns the slot index (0..SWAP_SLOTS-1) or -1 on failure.
+ *
+ * swap_slot_free: marks a previously allocated slot as free.
+ *
+ * These helpers acquire p->lock internally.
+ */
+
+int
+swap_slot_alloc(struct proc *p)
+{
+  if(p == 0)
+    return -1;
+
+  acquire(&p->lock);
+  for (int byte = 0; byte < SWAPMAP_BYTES; byte++) {
+    unsigned char b = p->swapmap[byte];
+    if (b != 0xFF) {
+      for (int bit = 0; bit < 8; bit++) {
+        unsigned char mask = 1 << bit;
+        if ((p->swapmap[byte] & mask) == 0) {
+          p->swapmap[byte] |= mask;
+          release(&p->lock);
+          return byte * 8 + bit;
+        }
+      }
+    }
+  }
+  release(&p->lock);
+  return -1;
+}
+
+void
+swap_slot_free(struct proc *p, int slot)
+{
+  if(p == 0)
+    return;
+  if (slot < 0 || slot >= SWAP_SLOTS)
+    return;
+
+  int byte = slot / 8;
+  int bit = slot % 8;
+  unsigned char mask = 1 << bit;
+
+  acquire(&p->lock);
+  p->swapmap[byte] &= ~mask;
+  release(&p->lock);
 }

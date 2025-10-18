@@ -1,3 +1,12 @@
+
+
+
+Note : The current version implemented by me for this assignment has the following - 
+user stack has been changed - placed at the top and starts from the top while heap lies below it expainding upwards. Hence some of the usertests are not meant to be run on this code for xv6.
+
+
+
+
 xv6 is a re-implementation of Dennis Ritchie's and Ken Thompson's Unix
 Version 6 (v6).  xv6 loosely follows the structure and style of v6,
 but is implemented for a modern RISC-V multiprocessor using ANSI C.
