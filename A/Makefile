@@ -12,6 +12,7 @@ OBJS = \
   $K/string.o \
   $K/main.o \
   $K/vm.o \
+  $K/swap.o \
   $K/proc.o \
   $K/swtch.o \
   $K/trampoline.o \
@@ -141,10 +142,9 @@ UPROGS=\
 	$U/_wc\
 	$U/_zombie\
 	$U/_logstress\
-	$U/_forphan\
 	$U/_swaptest\
+	$U/_forphan\
 	$U/_dorphan\
-	$U/_memstat_test\
 
 fs.img: mkfs/mkfs README $(UPROGS)
 	mkfs/mkfs fs.img README $(UPROGS)

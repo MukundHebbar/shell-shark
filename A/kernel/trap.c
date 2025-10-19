@@ -68,16 +68,33 @@ usertrap(void)
     syscall();
   } else if((which_dev = devintr()) != 0){
     // ok
-  } else if(r_scause() == 12 || r_scause() == 13 || r_scause() == 15) {
-    // page fault (instruction=12, load=13, store=15)
-    if(vmfault(p->pagetable, r_stval(),
-               (r_scause() == 12) ? 2 : ((r_scause() == 13) ? 1 : 0)) == 0) {
-      // vmfault failed - invalid access, kill the process
-      setkilled(p);
-    }
+  } else if((r_scause() == 15 || r_scause() == 13 || r_scause()==12) &&
+            vmfault(p->pagetable, r_stval(), (r_scause() == 13)? 1 : 0) != 0) {
+    // page fault on lazily-allocated page
   } else {
-    printf("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
-    printf("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());
+    // Log invalid access before killing
+    uint64 scause = r_scause();
+    uint64 stval = r_stval();
+    char *access;
+    if(scause == 12)
+      access = "exec";
+    else if(scause == 13)
+      access = "read";
+    else if(scause == 15)
+      access = "write";
+    else
+      access = "unknown";
+    
+    // Check if this is due to swap being full
+    if(p->swap_full) {
+      printf("[pid %d] KILL swap-full\n", p->pid);
+    } else if(scause == 12 || scause == 13 || scause == 15) {
+      // Only log KILL for page faults (not other unexpected traps)
+      printf("[pid %d] KILL invalid-access va=0x%lx access=%s\n", p->pid, stval, access);
+    } else {
+      printf("usertrap(): unexpected scause 0x%lx pid=%d\n", scause, p->pid);
+      printf("            sepc=0x%lx stval=0x%lx\n", r_sepc(), stval);
+    }
     setkilled(p);
   }
 

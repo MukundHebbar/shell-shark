@@ -5,10 +5,6 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
-#include "sleeplock.h"
-#include "fs.h"
-#include "file.h"
-#include "stat.h"
 
 struct cpu cpus[NCPU];
 
@@ -59,16 +55,6 @@ procinit(void)
       initlock(&p->lock, "proc");
       p->state = UNUSED;
       p->kstack = KSTACK((int) (p - proc));
-      // Initialize swap & logging metadata
-      p->swapfile = 0;
-      memset(p->swapmap, 0, sizeof(p->swapmap));
-      memset(p->seqmap, 0, sizeof(p->seqmap));
-      p->fifo_head = 0;
-      p->fifo_tail = 0;
-      p->seq_counter = 0;
-      p->last_victim_seq = 0;
-      p->heap_start = 0;
-      p->stack_top = 0;
   }
 }
 
@@ -160,10 +146,27 @@ found:
   p->context.ra = (uint64)forkret;
   p->context.sp = p->kstack + PGSIZE;
 
-  // Initialize per-process swap metadata.
-  p->swapfile = 0;
-  memset(p->swapmap, 0, sizeof(p->swapmap));
+  // Initialize lazy loading fields
+  p->exec_inode = 0;
+  p->num_segments = 0;
   
+  // Initialize swap fields
+  p->swap_file = 0;
+  memset(p->swap_bitmap, 0, sizeof(p->swap_bitmap));
+  p->swap_used_slots = 0;
+  
+  // Initialize FIFO queue
+  p->fifo_head = 0;
+  p->fifo_tail = 0;
+  p->fifo_size = 0;
+  p->fifo_seq_counter = 0;
+  
+  // Initialize page tracking
+  p->num_pages = 0;
+  
+  // Initialize fault flags
+  p->swap_full = 0;
+
   return p;
 }
 
@@ -179,31 +182,24 @@ freeproc(struct proc *p)
   if(p->pagetable)
     proc_freepagetable(p->pagetable, p->sz);
   p->pagetable = 0;
-  p->sz = 0;
-
-  // drop reference to executable inode if present
-  if (p->exec) {
-    iput(p->exec);
-    p->exec = 0;
-  }
-
-  // drop reference to swapfile inode if present
-  if (p->swapfile) {
-    // iput may free the inode; do it inside a filesystem transaction.
-    begin_op();
-    iput(p->swapfile);
-    p->swapfile = 0;
-    end_op();
-  }
-  // clear swapmap
-  memset(p->swapmap, 0, sizeof(p->swapmap));
   
+  // Note: exec_inode and swap_file are released in kexit() where we can safely use begin_op/end_op
+  // Here we just clear the pointers (already released or will be by parent)
+  p->exec_inode = 0;
+  p->swap_file = 0;
+  
+  p->sz = 0;
   p->pid = 0;
   p->parent = 0;
   p->name[0] = 0;
   p->chan = 0;
   p->killed = 0;
   p->xstate = 0;
+  p->num_segments = 0;
+  p->swap_used_slots = 0;
+  p->fifo_size = 0;
+  p->num_pages = 0;
+  p->swap_full = 0;
   p->state = UNUSED;
 }
 
@@ -324,17 +320,13 @@ kfork(void)
       np->ofile[i] = filedup(p->ofile[i]);
   np->cwd = idup(p->cwd);
 
-  // Duplicate executable metadata so child can lazy-load same segments.
-  if (p->exec) {
-    np->exec = idup(p->exec);
-    np->elf_entry = p->elf_entry;
-    np->elf_phoff = p->elf_phoff;
-    np->elf_phnum = p->elf_phnum;
-  } else {
-    np->exec = 0;
-    np->elf_entry = 0;
-    np->elf_phoff = 0;
-    np->elf_phnum = 0;
+  // Copy lazy exec info to child
+  if(p->exec_inode) {
+    np->exec_inode = idup(p->exec_inode);
+  }
+  np->num_segments = p->num_segments;
+  for(i = 0; i < p->num_segments; i++) {
+    np->segments[i] = p->segments[i];
   }
 
   safestrcpy(np->name, p->name, sizeof(p->name));
@@ -391,54 +383,14 @@ kexit(int status)
 
   begin_op();
   iput(p->cwd);
+  if(p->exec_inode)
+    iput(p->exec_inode);
   end_op();
   p->cwd = 0;
-
-  // Remove per-process swap file if it exists: "/pgswpNNNNN"
-  if (p->swapfile) {
-    char pathsw[MAXPATH];
-    char name[DIRSIZ];
-    int d;
-    int pid = p->pid;
-    // build "/pgswp" + 5 digits
-    pathsw[0] = '/'; pathsw[1] = 'p'; pathsw[2] = 'g'; pathsw[3] = 's'; pathsw[4] = 'w'; pathsw[5] = 'p';
-    int tmp = pid;
-    char digs[5];
-    for(d = 4; d >= 0; d--){
-      digs[d] = '0' + (tmp % 10);
-      tmp /= 10;
-    }
-    for(d = 0; d < 5; d++)
-      pathsw[6 + d] = digs[d];
-    pathsw[11] = 0;
-
-    begin_op();
-    struct inode *dp;
-    struct inode *ip;
-    uint off;
-    if ((dp = nameiparent(pathsw, name)) != 0) {
-      ilock(dp);
-      if ((ip = dirlookup(dp, name, &off)) != 0) {
-        ilock(ip);
-        // remove dir entry
-        struct dirent de;
-        memset(&de, 0, sizeof(de));
-        if (writei(dp, 0, (uint64)&de, off, sizeof(de)) != sizeof(de))
-          panic("kexit: remove swapfile writei");
-        if (ip->type != T_DIR) {
-          ip->nlink--;
-          iupdate(ip);
-        }
-        iunlockput(ip);
-      }
-      iunlockput(dp);
-    }
-
-    // drop our held reference to the swapfile inode INSIDE transaction
-    iput(p->swapfile);
-    p->swapfile = 0;
-    end_op();
-  }
+  p->exec_inode = 0;
+  
+  // Free swap file
+  swap_free(p);
 
   acquire(&wait_lock);
 

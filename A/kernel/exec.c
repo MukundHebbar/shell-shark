@@ -6,11 +6,8 @@
 #include "proc.h"
 #include "defs.h"
 #include "elf.h"
-#include "fs.h"
-#include "file.h"
-#include "stat.h"
 
-/* static int loadseg(pde_t *, uint64, struct inode *, uint, uint);
+//static int loadseg(pde_t *, uint64, struct inode *, uint, uint);
 
 // map ELF permissions to PTE permission bits.
 int flags2perm(int flags)
@@ -22,7 +19,7 @@ int flags2perm(int flags)
       perm |= PTE_W;
     return perm;
 }
- */
+
 //
 // the implementation of the exec() system call
 //
@@ -58,10 +55,8 @@ kexec(char *path, char **argv)
   if((pagetable = proc_pagetable(p)) == 0)
     goto bad;
 
-  // Record executable metadata for lazy-loading.
-  // We still scan program headers to determine the overall address space size (sz),
-  // but do not allocate or load program pages here. Pages will be loaded on demand
-  // by vmfault().
+  // Store program segments for lazy loading (don't load yet).
+  int seg_count = 0;
   for(i=0, off=elf.phoff; i<elf.phnum; i++, off+=sizeof(ph)){
     if(readi(ip, 0, (uint64)&ph, off, sizeof(ph)) != sizeof(ph))
       goto bad;
@@ -73,23 +68,26 @@ kexec(char *path, char **argv)
       goto bad;
     if(ph.vaddr % PGSIZE != 0)
       goto bad;
-    // Do not allocate physical pages for program segments here.
-    // Just increase sz to cover the segment so that accesses later trigger vmfault.
+    
+    // Store segment info for lazy loading
+    if(seg_count >= 4)
+      goto bad;  // Too many segments
+    p->segments[seg_count].vaddr = ph.vaddr;
+    p->segments[seg_count].memsz = ph.memsz;
+    p->segments[seg_count].filesz = ph.filesz;
+    p->segments[seg_count].offset = ph.off;
+    p->segments[seg_count].flags = ph.flags;
+    seg_count++;
+    
+    // Update sz to track the end of this segment
     if(ph.vaddr + ph.memsz > sz)
       sz = ph.vaddr + ph.memsz;
   }
-
-  // Keep a reference to the executable inode and store program-header metadata
-  // so vmfault() can load pages from the executable on demand.
-  // Release any previous exec reference first.
-  if (p->exec)
-    iput(p->exec);
-  p->exec = idup(ip);
-  p->elf_entry = elf.entry;
-  p->elf_phoff = elf.phoff;
-  p->elf_phnum = elf.phnum;
-
-  // We can release and put the original locked inode; idup kept a reference.
+  
+  // Keep inode reference for lazy loading (increment ref count)
+  p->exec_inode = idup(ip);
+  p->num_segments = seg_count;
+  
   iunlockput(ip);
   end_op();
   ip = 0;
@@ -149,126 +147,33 @@ kexec(char *path, char **argv)
   p->sz = sz;
   p->trapframe->epc = elf.entry;  // initial program counter = ulib.c:start()
   p->trapframe->sp = sp; // initial stack pointer
+  proc_freepagetable(oldpagetable, oldsz);
 
-  // Compute text/data ranges and heap/start for auditing and record in proc.
-  uint64 text_start = (uint64)-1, text_end = 0;
-  uint64 data_start = (uint64)-1, data_end = 0;
-  uint64 prog_end = 0;
-  if (p->exec) {
-    struct proghdr ph;
-    ilock(p->exec);
-    for (int i = 0; i < p->elf_phnum; i++) {
-      if (readi(p->exec, 0, (uint64)&ph, p->elf_phoff + i * sizeof(ph), sizeof(ph))
-          != sizeof(ph))
-        break;
-      if (ph.type != ELF_PROG_LOAD)
-        continue;
-      uint64 seg_start = ph.vaddr;
-      uint64 seg_end = ph.vaddr + ph.memsz;
-      if (ph.flags & ELF_PROG_FLAG_EXEC) {
-        if (text_start == (uint64)-1 || seg_start < text_start) text_start = seg_start;
-        if (seg_end > text_end) text_end = seg_end;
-      }
-      if (ph.flags & ELF_PROG_FLAG_WRITE) {
-        if (data_start == (uint64)-1 || seg_start < data_start) data_start = seg_start;
-        if (seg_end > data_end) data_end = seg_end;
-      }
-      if (seg_end > prog_end) prog_end = seg_end;
+  // Log lazy mapping initialization
+  // Find text and data segment boundaries
+  uint64 text_start = 0, text_end = 0, data_start = 0, data_end = 0;
+  for(i = 0; i < p->num_segments; i++) {
+    if(p->segments[i].flags & 0x1) {  // Executable segment (text)
+      if(text_start == 0 || p->segments[i].vaddr < text_start)
+        text_start = p->segments[i].vaddr;
+      if(p->segments[i].vaddr + p->segments[i].memsz > text_end)
+        text_end = p->segments[i].vaddr + p->segments[i].memsz;
+    } else if(p->segments[i].flags & 0x2) {  // Writable segment (data)
+      if(data_start == 0 || p->segments[i].vaddr < data_start)
+        data_start = p->segments[i].vaddr;
+      if(p->segments[i].vaddr + p->segments[i].memsz > data_end)
+        data_end = p->segments[i].vaddr + p->segments[i].memsz;
     }
-    iunlock(p->exec);
   }
-  if (text_start == (uint64)-1) text_start = 0;
-  if (data_start == (uint64)-1) data_start = 0;
-  uint64 heap_start = PGROUNDUP(prog_end);
-
-  // Store in proc for later use by vm/tracing.
-  p->heap_start = heap_start;
-  p->stack_top = sp;
-
-  // Auditors require exact init log format.
+  uint64 heap_start = sp;  // heap starts at stack_top
   printf("[pid %d] INIT-LAZYMAP text=[0x%lx,0x%lx) data=[0x%lx,0x%lx) heap_start=0x%lx stack_top=0x%lx\n",
          p->pid, text_start, text_end, data_start, data_end, heap_start, sp);
 
-  //
-  // Create a per-process swap file in the root: "/pgswpNNNNN"
-  // Must succeed for exec to succeed (simple and robust).
-  //
-  {
-    char pathsw[MAXPATH];
-    char name[DIRSIZ];
-    int d;
-    int pid = p->pid;
-    // build "/pgswp" + 5 digits
-    pathsw[0] = '/'; pathsw[1] = 'p'; pathsw[2] = 'g'; pathsw[3] = 's'; pathsw[4] = 'w'; pathsw[5] = 'p';
-    // fill 5 digits (leading zeros)
-    int tmp = pid;
-    char digs[5];
-    for(d = 4; d >= 0; d--){
-      digs[d] = '0' + (tmp % 10);
-      tmp /= 10;
-    }
-    for(d = 0; d < 5; d++)
-      pathsw[6 + d] = digs[d];
-    pathsw[11] = 0;
-
-    begin_op();
-    struct inode *dp;
-    struct inode *ipexist;
-    uint off;
-    if((dp = nameiparent(pathsw, name)) == 0){
-      end_op();
-      goto bad;
-    }
-    ilock(dp);
-
-    // If a file with same name exists, remove it first.
-    if((ipexist = dirlookup(dp, name, &off)) != 0){
-      ilock(ipexist);
-      struct dirent de;
-      memset(&de, 0, sizeof(de));
-      if(writei(dp, 0, (uint64)&de, off, sizeof(de)) != sizeof(de))
-        panic("exec: create_swapfile writei");
-      if(ipexist->type == T_DIR){
-        iunlockput(ipexist);
-        iunlockput(dp);
-        end_op();
-        goto bad;
-      }
-      ipexist->nlink--;
-      iupdate(ipexist);
-      iunlockput(ipexist);
-    }
-
-    // allocate inode for swap file
-    struct inode *swi = ialloc(dp->dev, T_FILE);
-    if(swi == 0){
-      iunlockput(dp);
-      end_op();
-      goto bad;
-    }
-    ilock(swi);
-    swi->nlink = 1;
-    iupdate(swi);
-
-    if(dirlink(dp, name, swi->inum) < 0){
-      // failure - undo
-      swi->nlink = 0;
-      iupdate(swi);
-      iunlockput(swi);
-      iunlockput(dp);
-      end_op();
-      goto bad;
-    }
-    iunlockput(dp);
-
-    // store reference in process (keep inode referenced)
-    p->swapfile = swi;
-    // unlock the inode but keep reference
-    iunlock(swi);
-    end_op();
+  // Initialize swap file for this process
+  if(swap_init(p) < 0) {
+    printf("[pid %d] exec: swap_init failed\n", p->pid);
+    goto bad;
   }
-
-  proc_freepagetable(oldpagetable, oldsz);
 
   return argc; // this ends up in a0, the first argument to main(argc, argv)
 
@@ -286,7 +191,7 @@ kexec(char *path, char **argv)
 // va must be page-aligned
 // and the pages from va to va+sz must already be mapped.
 // Returns 0 on success, -1 on failure.
-/*static int
+/**static int
 loadseg(pagetable_t pagetable, uint64 va, struct inode *ip, uint offset, uint sz)
 {
   uint i, n;
@@ -305,4 +210,5 @@ loadseg(pagetable_t pagetable, uint64 va, struct inode *ip, uint offset, uint sz
   }
   
   return 0;
-} */
+}
+*/

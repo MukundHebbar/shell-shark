@@ -360,47 +360,6 @@ typedef uint64 *pagetable_t; // 512 PTEs
 #define PTE_W (1L << 2)
 #define PTE_X (1L << 3)
 #define PTE_U (1L << 4) // user can access
-// Global bit (supervisor only)
-#define PTE_G (1L << 5)
-// Accessed and Dirty bits (set by hardware)
-#define PTE_A (1L << 6)
-#define PTE_D (1L << 7)
-
-// Swapped flag: indicates the page is stored in this process's swap file.
-// When this bit is set, PTE_V must be 0. The remaining high bits of the PTE
-// (the same field normally used to store the physical page number) will
-// hold the swap slot number.
-//
-// We choose bit 9 (within the low-10 flag bits) for PTE_S so that
-// PTE_FLAGS still masks it and the slot number can occupy the PTE's
-// upper bits (shifted by 10 like physical page numbers).
-#define PTE_S (1L << 9) // swapped (page stored on disk)
-
-// Helpers to build and inspect swapped PTEs.
-// Encode a swap slot into a PTE with the swapped flag set.
-#define SWAP_SLOT2PTE(slot) ((((uint64)(slot)) << 10) | PTE_S)
-// Extract swap slot number from a swapped PTE.
-#define PTE2SWAP_SLOT(pte) (((pte) >> 10))
-// Check whether a PTE denotes a swapped page.
-#define PTE_IS_SWAPPED(pte) (((pte) & PTE_S) != 0)
-
-// Swapped flag: indicates the page is stored in this process's swap file.
-// When this bit is set, PTE_V must be 0. The remaining high bits of the PTE
-// (the same field normally used to store the physical page number) will
-// hold the swap slot number.
-//
-// We choose bit 9 (within the low-10 flag bits) for PTE_S so that
-// PTE_FLAGS still masks it and the slot number can occupy the PTE's
-// upper bits (shifted by 10 like physical page numbers).
-#define PTE_S (1L << 9) // swapped (page stored on disk)
-
-// Helpers to build and inspect swapped PTEs.
-// Encode a swap slot into a PTE with the swapped flag set.
-#define SWAP_SLOT2PTE(slot) ((((uint64)(slot)) << 10) | PTE_S)
-// Extract swap slot number from a swapped PTE.
-#define PTE2SWAP_SLOT(pte) (((pte) >> 10))
-// Check whether a PTE denotes a swapped page.
-#define PTE_IS_SWAPPED(pte) (((pte) & PTE_S) != 0)
 
 // shift a physical address to the right place for a PTE.
 #define PA2PTE(pa) ((((uint64)pa) >> 12) << 10)

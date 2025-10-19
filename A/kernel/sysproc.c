@@ -116,81 +116,38 @@ sys_memstat(void)
   struct proc *p = myproc();
   struct proc_mem_stat info;
   
-  // Get the user-space address where to copy the result
+  // Get user pointer
   argaddr(0, &addr);
   
-  // Initialize the structure
+  // Fill in basic info
   info.pid = p->pid;
-  info.num_pages_total = 0;
+  info.num_pages_total = p->num_pages;
+  info.next_fifo_seq = p->fifo_seq_counter;
+  
+  // Count resident and swapped pages
   info.num_resident_pages = 0;
   info.num_swapped_pages = 0;
-  info.next_fifo_seq = p->seq_counter + 1;
   
-  // Calculate total number of pages from 0 to p->sz
-  uint64 total_pages = PGROUNDUP(p->sz) / PGSIZE;
-  info.num_pages_total = (int)total_pages;
-  
-  // Iterate through all virtual pages and collect information
-  int page_idx = 0;
-  for (uint64 va = 0; va < p->sz && page_idx < MAX_PAGES_INFO; va += PGSIZE) {
-    pte_t *pte = walk(p->pagetable, va, 0);
-    
-    // Initialize page_stat entry
-    info.pages[page_idx].va = (uint)va;
-    info.pages[page_idx].is_dirty = 0;
-    info.pages[page_idx].seq = -1;
-    info.pages[page_idx].swap_slot = -1;
-    
-    if (pte == 0) {
-      // No PTE allocated - page is unmapped
-      info.pages[page_idx].state = UNMAPPED;
-    } else if (*pte & PTE_V) {
-      // Page is valid (resident in memory)
-      info.pages[page_idx].state = RESIDENT;
+  for(int i = 0; i < p->num_pages; i++) {
+    if(p->pages[i].state == 1)  // RESIDENT
       info.num_resident_pages++;
-      
-      // Check if dirty bit is set
-      if (*pte & PTE_D) {
-        info.pages[page_idx].is_dirty = 1;
-      }
-      
-      // Find the sequence number from the FIFO queue
-      // Search through the circular FIFO buffer between head and tail
-      acquire(&p->lock);
-      int count = 0;
-      int idx = p->fifo_head;
-      while (idx != p->fifo_tail && count < SWAP_SLOTS) {
-        if (p->swap_fifo[idx] == va) {
-          info.pages[page_idx].seq = (int)p->seqmap[idx];
-          break;
-        }
-        idx = (idx + 1) % SWAP_SLOTS;
-        count++;
-      }
-      release(&p->lock);
-      
-    } else if (PTE_IS_SWAPPED(*pte)) {
-      // Page is swapped out
-      info.pages[page_idx].state = SWAPPED;
+    else if(p->pages[i].state == 2)  // SWAPPED
       info.num_swapped_pages++;
-      info.pages[page_idx].swap_slot = (int)PTE2SWAP_SLOT(*pte);
-      
-      // Swapped pages can still have dirty bit preserved in PTE flags
-      if (*pte & PTE_D) {
-        info.pages[page_idx].is_dirty = 1;
-      }
-    } else {
-      // PTE exists but is neither valid nor swapped - unmapped
-      info.pages[page_idx].state = UNMAPPED;
-    }
-    
-    page_idx++;
   }
   
-  // Copy the result to user space
-  if (copyout(p->pagetable, addr, (char *)&info, sizeof(info)) < 0) {
-    return -1;
+  // Copy page info (up to MAX_PAGES_INFO)
+  int num_to_copy = p->num_pages < MAX_PAGES_INFO ? p->num_pages : MAX_PAGES_INFO;
+  for(int i = 0; i < num_to_copy; i++) {
+    info.pages[i].va = p->pages[i].va;
+    info.pages[i].state = p->pages[i].state;
+    info.pages[i].is_dirty = p->pages[i].dirty;
+    info.pages[i].seq = p->pages[i].fifo_seq;
+    info.pages[i].swap_slot = p->pages[i].swap_slot;
   }
+  
+  // Copy to user space
+  if(copyout(p->pagetable, addr, (char *)&info, sizeof(info)) < 0)
+    return -1;
   
   return 0;
 }

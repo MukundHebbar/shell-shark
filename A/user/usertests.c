@@ -2752,7 +2752,7 @@ struct test {
   void (*f)(char *);
   char *s;
 } quicktests[] = {
-   {copyin, "copyin"},
+ {copyin, "copyin"},
   {copyout, "copyout"},
   {copyinstr1, "copyinstr1"},
   {copyinstr2, "copyinstr2"},
@@ -2768,7 +2768,7 @@ struct test {
   {writetest, "writetest"},
   {writebig, "writebig"},
   {createtest, "createtest"},
- {dirtest, "dirtest"},
+  {dirtest, "dirtest"},
   {exectest, "exectest"},
   {pipe1, "pipe1"},
   {killstatus, "killstatus"},
@@ -2778,7 +2778,7 @@ struct test {
   {twochildren, "twochildren"},
   {forkfork, "forkfork"},
   {forkforkfork, "forkforkfork"},
-  {reparent2, "reparent2"}, 
+  {reparent2, "reparent2"},
   {mem, "mem"},
   {sharedfd, "sharedfd"},
   {fourfiles, "fourfiles"},
@@ -2796,17 +2796,17 @@ struct test {
   {iref, "iref"},
   {forktest, "forktest"},
   {sbrkbasic, "sbrkbasic"},
-  {sbrkmuch, "sbrkmuch"}, 
+  {sbrkmuch, "sbrkmuch"},
   {kernmem, "kernmem"},
   {MAXVAplus, "MAXVAplus"},
-  //{sbrkfail, "sbrkfail"},
+  //{sbrkfail, "sbrkfail"}, 
   {sbrkarg, "sbrkarg"},
   {validatetest, "validatetest"},
   {bsstest, "bsstest"},
   {bigargtest, "bigargtest"},
-  {argptest, "argptest"}, 
- // {stacktest, "stacktest"},
-  //{nowrite, "nowrite"},
+  {argptest, "argptest"},
+  {stacktest, "stacktest"},
+  {nowrite, "nowrite"},
   {pgbug, "pgbug" },
   {sbrkbugs, "sbrkbugs" },
   {sbrklast, "sbrklast"},
@@ -3162,47 +3162,63 @@ runtests(struct test *tests, char *justone, int continuous) {
 }
 
 
-/* countfree removed: sbrk is lazy by default in this build, so
-  counting free pages with sbrk() is unreliable and has been removed. */
+// use sbrk() to count how many free physical memory pages there are.
+int
+countfree()
+{
+  int n = 0;
+  uint64 sz0 = (uint64)sbrk(0);
+  while(1){
+    char *a = sbrk(PGSIZE);
+    if(a == SBRK_ERROR){
+      break;
+    }
+    n += 1;
+  }
+  sbrk(-((uint64)sbrk(0) - sz0));  
+  return n;
+}
 
 int
 drivetests(int quick, int continuous, char *justone) {
- do {
-   printf("usertests starting\n");
-   int ntests = 0;
-   int n;
-
-   n = runtests(quicktests, justone, continuous);
-   if (n < 0) {
-     if (continuous != 2) {
-       return 1;
-     }
-   } else {
-     ntests += n;
-   }
-
-   if (!quick) {
-     if (justone == 0)
-       printf("usertests slow tests starting\n");
-     n = runtests(slowtests, justone, continuous);
-     if (n < 0) {
-       if (continuous != 2) {
-         return 1;
-       }
-     } else {
-       ntests += n;
-     }
-   }
-
-   /* Removed checks that relied on countfree() because sbrk() is
-      lazy and counting free pages via sbrk() is unreliable. */
-
-   if (justone != 0 && ntests == 0) {
-     printf("NO TESTS EXECUTED\n");
-     return 1;
-   }
- } while (continuous);
- return 0;
+  do {
+    printf("usertests starting\n");
+    // int free0 = countfree();
+    // int free1 = 0;
+    int ntests = 0;
+    int n;
+    n = runtests(quicktests, justone, continuous);
+    if (n < 0) {
+      if(continuous != 2) {
+        return 1;
+      }
+    } else {
+      ntests += n;
+    }
+    if(!quick) {
+      if (justone == 0)
+        printf("usertests slow tests starting\n");
+      n = runtests(slowtests, justone, continuous);
+      if (n < 0) {
+        if(continuous != 2) {
+          return 1;
+        }
+      } else {
+        ntests += n;
+      }
+    }
+    // if((free1 = countfree()) < free0) {
+    //   printf("FAILED -- lost some free pages %d (out of %d)\n", free1, free0);
+    //   if(continuous != 2) {
+    //     return 1;
+    //   }
+    // }
+    if (justone != 0 && ntests == 0) {
+      printf("NO TESTS EXECUTED\n");
+      return 1;
+    }
+  } while(continuous);
+  return 0;
 }
 
 int

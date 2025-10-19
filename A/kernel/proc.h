@@ -1,6 +1,3 @@
-#define SWAPMAP_BYTES 1024
-#define SWAP_SLOTS (SWAPMAP_BYTES * 8)
-
 // Saved registers for kernel context switches.
 struct context {
   uint64 ra;
@@ -84,6 +81,25 @@ struct trapframe {
 
 enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
 
+// ELF program segment for lazy loading
+struct progseg {
+  uint64 vaddr;                // Virtual address
+  uint64 memsz;                // Size in memory
+  uint64 filesz;               // Size in file
+  uint64 offset;               // Offset in file
+  int flags;                   // Permissions (ELF flags)
+};
+
+// Page metadata for tracking resident/swapped pages
+struct page_info {
+  uint64 va;                   // Virtual address (page-aligned)
+  int state;                   // 0=unmapped, 1=resident, 2=swapped
+  int swap_slot;               // Swap slot number (-1 if not swapped)
+  int dirty;                   // Dirty bit (1 if modified)
+  uint64 fifo_seq;             // FIFO sequence number
+  int in_segment;              // Which segment (-1 if heap/stack)
+};
+
 // Per-process state
 struct proc {
   struct spinlock lock;
@@ -107,43 +123,28 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
-
-  // Executable metadata for lazy-loading user code/data segments.
-  // exec points to the opened inode for the running program (kept referenced).
-  struct inode *exec;          // executable inode (or 0 if none)
-  uint64 elf_entry;            // ELF entry point
-  uint64 elf_phoff;            // offset of program headers in executable
-  int elf_phnum;               // number of program headers 
-
-// --- NEW FIELDS FOR SWAPPING / LOGGING ---
-struct inode *swapfile;      // Inode of the process's swap file
-char swapmap[1024];          // Bitmap for swap file slots (0=free, 1=used)
-
-// FIFO tracking of resident pages (per-process). We record virtual
-// addresses in arrival order to implement FIFO eviction. The queue
-// capacity is SWAP_SLOTS (an upper bound).
-uint64 swap_fifo[SWAP_SLOTS];
-uint64 seqmap[SWAP_SLOTS];   // per-slot resident sequence numbers
-int fifo_head;
-int fifo_tail;
-
-// Monotonic sequence counter used when pages become resident.
-uint64 seq_counter;
-// Last victim sequence (set by fifo_peek_and_advance) for logging VICTIM.
-uint64 last_victim_seq;
-
-// Track heap start and stack top for this image (for logging cause).
-uint64 heap_start;
-uint64 stack_top;
   
+  // Lazy loading support
+  struct inode *exec_inode;    // Executable inode (for lazy loading)
+  struct progseg segments[4];  // ELF program segments (max 4)
+  int num_segments;            // Number of segments
+  
+  // Swap file management
+  struct file *swap_file;      // Swap file handle
+  uint64 swap_bitmap[16];      // 1024 bits for 1024 slots (16 * 64 bits)
+  int swap_used_slots;         // Number of used slots
+  
+  // FIFO queue for resident pages
+  uint64 fifo_queue[512];      // Circular buffer of VAs
+  int fifo_head;               // Head of queue (oldest)
+  int fifo_tail;               // Tail of queue (newest)
+  int fifo_size;               // Current size
+  uint64 fifo_seq_counter;     // Global sequence counter for FIFO
+  
+  // Page metadata tracking
+  struct page_info pages[512]; // Track up to 512 pages
+  int num_pages;               // Number of tracked pages
+  
+  // Fault handling flags
+  int swap_full;               // Set when swap file is full
 };
- 
-// Number of bytes in the per-process swap bitmap and total swap slots.
-
- 
-// Allocate a swap slot in the process's swapmap using first-fit.
-// Returns the slot index (0..SWAP_SLOTS-1) on success, -1 on failure.
-int swap_slot_alloc(struct proc *p);
- 
-// Free a previously allocated swap slot.
-void swap_slot_free(struct proc *p, int slot);

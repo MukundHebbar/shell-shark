@@ -170,6 +170,22 @@ int             copyinstr(pagetable_t, char *, uint64, uint64);
 int             ismapped(pagetable_t, uint64);
 uint64          vmfault(pagetable_t, uint64, int);
 
+// swap.c
+int             swap_init(struct proc*);
+void            swap_free(struct proc*);
+int             swap_alloc_slot(struct proc*);
+void            swap_free_slot(struct proc*, int);
+int             swap_out(struct proc*, int, uint64);
+int             swap_in(struct proc*, int, uint64);
+struct page_info* page_find(struct proc*, uint64);
+struct page_info* page_add(struct proc*, uint64, int);
+void            page_remove(struct proc*, uint64);
+void            fifo_add(struct proc*, uint64);
+uint64          fifo_remove_head(struct proc*);
+void            fifo_remove_va(struct proc*, uint64);
+int             evict_page(struct proc*);
+uint64          kalloc_with_evict(struct proc*);
+
 // plic.c
 void            plicinit(void);
 void            plicinithart(void);
