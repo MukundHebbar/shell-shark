@@ -1,0 +1,3 @@
+echo hi
+sleep 5s & echo hi ; echo bye
+hi
